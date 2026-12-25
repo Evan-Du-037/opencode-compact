@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test"
-import { summarizeHistory, isContextOverflow, splitPieces } from "../src/summary.ts"
+import { isTooLarge } from "../src/provider-error.ts"
+import { summarizeHistory, splitPieces } from "../src/summary.ts"
 import { estimateTokens } from "../src/tokens.ts"
 
 const overflow = () => new Error("Generate.UnavailableError: context_length_exceeded: Your input exceeds the context window of this model.")
@@ -181,8 +182,38 @@ test("non-overflow errors never trigger splitting", async () => {
     await expect(summarizeHistory({ prompt: "RULES", messages, signal: signal(), generate: async () => { calls++; throw new Error(message) } })).rejects.toThrow(message)
     expect(calls).toBe(1)
   }
-  expect(isContextOverflow(new Error("maximum context length exceeded"))).toBe(true)
-  expect(isContextOverflow(new Error("prompt is too long"))).toBe(true)
+})
+test("every wording OpenCode reads as too large starts splitting; throttles and other refusals do not", async () => {
+  const refused = (status: number, message: string) => Object.assign(new Error(message), { status })
+  for (const error of [
+    new Error("Prompt 超长"),
+    new Error("Prompt too long"),
+    new Error("Your input exceeds the context window of this model. Please adjust your input and try again."),
+    new Error("prompt is too long: 215000 tokens > 200000 maximum"),
+    new Error("input length and `max_tokens` exceed context limit: 210000 + 32000 > 200000"),
+    new Error("The input token count exceeds the maximum number of tokens allowed (1000000 vs 65536)."),
+    new Error("Request entity too large"),
+    refused(413, "upstream rejected the request"),
+    // Z.ai's and OpenCode Console's 64 MiB request-body caps.
+    new Error("Request size exceeds the limit of 67108864 bytes"),
+    new Error("Request bodies must be at most 1048576 bytes"),
+    new Error("context_length_exceeded: Your input exceeds the context window of this model."),
+    Object.assign(new Error("Prompt 超长"), { reason: "invalid_request", status: 400 }),
+    { cause: new Error("Request entity too large") },
+  ]) expect(isTooLarge(error)).toBe(true)
+  for (const error of [
+    new Error("Rate limit reached"), new Error("Too many requests"), new Error("too many tokens, please wait"),
+    new Error("fixture generation rejected"), new Error("401 Unauthorized"), new Error("network error"),
+  ]) expect(isTooLarge(error)).toBe(false)
+  // End to end: the refusal OpenCode hands the plugin makes the whole-history request split.
+  const pieces: string[] = []
+  const result = await summarizeHistory({ prompt: "RULES", messages, signal: signal(), generate: async p => {
+    if (p.includes("<conversation-history>")) throw Object.assign(new Error("Prompt 超长"), { reason: "invalid_request", status: 400 })
+    if (payload(p).pieces) { pieces.push(p); return JSON.stringify({ summary: "part", quotes: [] }) }
+    return "merged after a real refusal"
+  } })
+  expect(pieces).toHaveLength(2)
+  expect(result.summary).toBe("merged after a real refusal")
 })
 test("failure in a later chunk never returns a partial summary", async () => {
   let fragments = 0

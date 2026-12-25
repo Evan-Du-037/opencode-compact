@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test"
-import { isConnectionLoss, waitForRetry } from "../src/retry.ts"
+import { isConnectionLoss, isRetryable, MAX_RETRIES, retryDelay, waitForRetry } from "../src/retry.ts"
 import { summarizeHistory } from "../src/summary.ts"
 import { estimateTokens } from "../src/tokens.ts"
 
 const reset = () => new Error("Generate.ProviderRequestError: Connection lost while reading the response: ECONNRESET: The socket connection was closed unexpectedly.")
+const refused = (fields: object, message = "provider failed") => Object.assign(new Error(message), fields)
 const messages = [{ role: "user", content: "first history" }, { role: "user", content: "second history" }]
 const base = () => ({ prompt: "RULES", messages, signal: new AbortController().signal, wait: async () => {} })
 const overflow = () => new Error("context_length_exceeded")
@@ -15,26 +16,87 @@ test("only affirmative connection loss errors qualify, including wrapped socket 
   for (const error of [circular, new Error("network error"), new Error("401 Unauthorized"), new Error("429 rate limit"), new Error("System detected potentially unsafe or sensitive content"), overflow(), new Error("request timed out"), new DOMException("Aborted", "AbortError")]) expect(isConnectionLoss(error)).toBe(false)
 })
 
-test("same request retries twice with bounded backoff, then succeeds and reports its usage once", async () => {
+test("backoff doubles from 2 s, caps at 10 s, honors the provider's wait and never exceeds 15 minutes", () => {
+  expect([0, 1, 2, 3, 9].map(attempt => retryDelay(attempt))).toEqual([2000, 4000, 8000, 10000, 10000])
+  expect(retryDelay(0, 30000)).toBe(30000)
+  expect(retryDelay(3, 500)).toBe(10000)
+  expect(retryDelay(0, 3_600_000)).toBe(900_000)
+})
+
+test("throttles, overload, server faults and lost connections are retried; credentials, rejected requests and content blocks fail at once", () => {
+  for (const error of [
+    refused({ reason: "rate_limit", status: 429 }, "Rate limit reached"),
+    refused({ reason: "overloaded", status: 503 }),
+    refused({ reason: "provider", status: 500 }, "internal server error"),
+    refused({ reason: "provider" }, "fetch failed"),
+    reset(),
+    new Error("request failed", { cause: refused({ reason: "provider" }) }),
+  ]) expect(isRetryable(error)).toBe(true)
+  for (const error of [
+    refused({ reason: "authentication", status: 401 }),
+    refused({ reason: "content_filter" }),
+    refused({ reason: "invalid_request" }, "unknown model"),
+    new Error("模型返回了空摘要。"),
+    new Error("network error"),
+  ]) expect(isRetryable(error)).toBe(false)
+})
+
+test("a plan or balance limit shares the throttling category but is not retried", () => {
+  for (const message of [
+    "You exceeded your current quota, please check your plan and billing details.",
+    "insufficient_quota", "usage_not_included", "FreeUsageLimitError",
+    "余额不足，请充值后重试", "套餐已过期",
+  ]) expect(isRetryable(refused({ reason: "rate_limit", status: 429 }, message))).toBe(false)
+  expect(isRetryable(refused({ reason: "rate_limit", status: 429 }, "token_quota_exceeded: too many requests per minute"))).toBe(true)
+})
+
+test("a certificate failure is not retried", () => {
+  expect(isRetryable(refused({ reason: "provider" }, "fetch failed: UNABLE_TO_VERIFY_LEAF_SIGNATURE"))).toBe(false)
+})
+
+test("a transient fault is retried with the same request until it clears, and reports its usage once", async () => {
   const prompts: string[] = [], delays: number[] = []
   const result = await summarizeHistory({ ...base(), wait: async ms => { delays.push(ms) }, generate: async p => {
     prompts.push(p)
-    if (prompts.length < 3) throw reset()
+    if (prompts.length <= MAX_RETRIES) throw refused({ reason: "provider", status: 500 })
     return "complete summary"
   } })
   expect(result.summary).toBe("complete summary")
-  expect(prompts).toHaveLength(3)
+  expect(prompts).toHaveLength(MAX_RETRIES + 1)
   expect(new Set(prompts).size).toBe(1)
-  expect(delays).toEqual([2000, 5000])
+  expect(delays).toEqual([2000, 4000, 8000, ...Array(MAX_RETRIES - 3).fill(10000)])
   expect(result.tokens.input).toBe(estimateTokens(prompts[0]))
   expect(result.tokens.output).toBe(estimateTokens("complete summary"))
 })
 
-test("persistent disconnection stops after three attempts and preserves original error", async () => {
+test("ten retries is the bound, and the provider's last error is kept", async () => {
   let calls = 0
-  const error = reset()
+  const error = refused({ reason: "provider", status: 500 })
   await expect(summarizeHistory({ ...base(), generate: async () => { calls++; throw error } })).rejects.toBe(error)
-  expect(calls).toBe(3)
+  expect(calls).toBe(MAX_RETRIES + 1)
+})
+
+test("the wait the provider asked for is used for the next attempt", async () => {
+  const delays: number[] = []
+  let calls = 0
+  const result = await summarizeHistory({ ...base(), wait: async ms => { delays.push(ms) }, generate: async () => {
+    if (++calls === 1) throw Object.assign(new Error("Rate limit reached"), { reason: "rate_limit", status: 429, retryAfterMs: 45000 })
+    return "after the wait"
+  } })
+  expect(result.summary).toBe("after the wait")
+  expect(delays).toEqual([45000])
+})
+
+test("a refusal that will not clear is sent once", async () => {
+  for (const error of [
+    refused({ reason: "authentication", status: 401 }),
+    refused({ reason: "invalid_request" }, "unknown model"),
+    refused({ reason: "rate_limit" }, "You exceeded your current quota"),
+  ]) {
+    let calls = 0
+    await expect(summarizeHistory({ ...base(), generate: async () => { calls++; throw error } })).rejects.toBe(error)
+    expect(calls).toBe(1)
+  }
 })
 
 test("a later chunk and merge retry independently without regenerating completed chunks", async () => {

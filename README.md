@@ -28,13 +28,29 @@
 4. 分段模型标记的保留原文必须与对应历史字符串匹配；通过核对的原文由程序单独携带，最终正文未包含时会逐字附在末尾。原文的定位和跨段理解仍依赖模型，不能保证找到所有所需片段。
 5. 所有阶段成功后才提交最终摘要。格式错误、原文不匹配、不可恢复的提供商错误或取消都会停止；不会把部分结果写成成功压缩。
 
-正常情况下只生成一次摘要；明确收到 `context_length_exceeded` 等超限错误后才分块。分块会增加调用次数和费用，中间摘要仅保存在内存，失败后再次压缩会重新开始。每次最多 64 次生成调用、12 层拆分、6 轮合并；过小片段仍超限或摘要不再缩短时停止。分块路径保留原文总计不超过 32000 字符，最终结果不超过 48000 字符；超过会报错而不是截断。这些是工作量和文本大小限制，不等同于模型 token 窗口的精确估算。
+正常情况下只生成一次摘要；服务商以“请求太长”拒绝后才分块。超限按 OpenCode 使用的同一张报错文字表识别，覆盖智谱（`Prompt 超长`）、OpenAI、Anthropic、Gemini 等服务商的写法，HTTP 413 也算在内；限流、认证失败这类拒绝不会触发分块。分块会增加调用次数和费用，中间摘要仅保存在内存，失败后再次压缩会重新开始。每次最多 64 次生成调用、12 层拆分、6 轮合并；过小片段仍超限或摘要不再缩短时停止。分块路径保留原文总计不超过 32000 字符，最终结果不超过 48000 字符；超过会报错而不是截断。这些是工作量和文本大小限制，不等同于模型 token 窗口的精确估算。
 
-## 断连重试
+## 出错重试
 
-遇到 `ECONNRESET`、`EPIPE` 等明确的连接中断时，同一请求最多额外重试两次，分别等待 2 秒和 5 秒。重试保持原模型和提示词，分块和合并阶段只重试当前失败的请求，已完成结果继续保存在内存中。等待期间可用 OpenCode 原生中止，不再继续重试。断连本身不会触发分块。
+摘要请求因**临时故障**失败时，同一个请求原样重发：等待时间从 2 秒起逐次翻倍，单次最长 10 秒，最多重试 10 次（每次都失败时，插件自己累计等待约 84 秒）；服务商在报错里说明了多久后再试时照办，最长 15 分钟。会重试的情况：
 
-认证失败、内容审核拒绝、普通限流、含糊的网络错误和超时不会触发重试。断连前服务端可能已执行请求，因此重试可能重复计费。重试计入每次压缩的 64 次调用上限；持续失败时不提交半截摘要。
+- 限流（HTTP 429）、服务商过载、服务端错误（如 HTTP 500）；
+- 连接中断（`ECONNRESET`、`EPIPE`、`socket hang up` 等）。
+
+限流时实际发出的请求更多、等得更久：OpenCode 在插件的每次调用内部，对被限流的请求还会按同样的节奏再发最多 3 次（实测两次调用共 7 次请求、约 22 秒）。两层叠加，持续限流时按实测推算约 4 分钟才放弃。
+
+不会重试的情况：认证失败、请求被拒（如模型名写错）、内容审核拦截、额度或余额用完、证书错误。重试保持原模型和提示词；分块和合并阶段只重试当前失败的请求，已完成结果继续保存在内存中。等待期间可用 OpenCode 原生中止，不再继续重试。
+
+断连前服务端可能已执行请求，因此重试可能重复计费。重试计入每次压缩的 64 次调用上限；持续失败时不提交半截摘要。
+
+这套规则照搬 OpenCode 对自己模型调用的重试策略，但插件接口看不到的东西做不到一样：
+
+- **额度用完只能按文字区分。** 原生靠错误代码区分“限流”和“额度用完”，插件拿到的错误里没有代码，只能按报错文字里常见的额度字样判断（含中文写法）。判断不出的会当作限流重试，多等约 84 秒后才失败。
+- **看不到超时。** 原生对超时最多重试 3 次，这里没有这个限制。
+- **网络不通没有单独的一小时预算。** 原生对“主机解析不到、没有路由”这类错误按自己的节奏重试最多一小时。
+- **没有随机抖动。** 原生会在等待时间上加一点随机量，避免多个请求同时重发。
+- **看不到服务商的“是否建议重试”响应头**（`x-should-retry`）。
+- **模型输出无法解析时也会重试。** 原生对这类错误不重试；插件拿到的这类错误和服务端错误是同一个类别。
 
 ## 撤销和恢复压缩
 
@@ -84,7 +100,7 @@ bash install.sh --config-dir /tmp/opencode-compact-config
 
 - 历史范围由 OpenCode 选择；已被原生裁剪或截断的内容无法恢复。
 - OpenCode 可能在摘要旁保留近期消息；摘要的取舍不删除历史数据库。
-- 自定义摘要不经过 OpenCode 自带的格式校验和“超限时删减历史”重试，超限由本插件的分块恢复处理。
+- 自定义摘要不经过 OpenCode 自带的格式校验和“超限时删减历史”重试，OpenCode 也不再替这次请求重试：超限由本插件的分块恢复处理，临时故障由插件按“出错重试”一节的规则重试。
 - 开始后可使用 OpenCode 原生中止；插件退出时会取消尚未完成的生成请求。已完成调用无法撤回。
 - 旧版本的 `"review": false` 选项已无作用，留在配置里没有影响。
 
@@ -103,6 +119,7 @@ bun scripts/smoke.ts --overflow --overflow-fail
 bun scripts/smoke.ts --auto --overflow --overflow-fail
 bun scripts/smoke.ts --disconnect
 bun scripts/smoke.ts --auto --disconnect --overflow
+bun scripts/smoke.ts --disconnect --overflow
 bun scripts/smoke.ts --disconnect --disconnect-always
 bun scripts/smoke.ts --auto --disconnect --disconnect-always
 bun scripts/smoke.ts --disconnect --disconnect-cancel
@@ -110,6 +127,9 @@ bun scripts/smoke.ts --auto --disconnect --disconnect-cancel
 bun scripts/smoke.ts --background
 bun scripts/smoke.ts --undo
 bun scripts/smoke.ts --compaction-model
+bun scripts/smoke.ts --provider-errors
+bun scripts/smoke.ts --server-error
+bun scripts/smoke.ts --rate-limit
 bun scripts/smoke.ts --interrupt
 bun scripts/smoke.ts --auto --interrupt
 bun scripts/smoke.ts --hold --slow
@@ -117,6 +137,8 @@ bun scripts/smoke.ts --hold --slow
 
 冒烟脚本在隔离的 OpenCode 服务上运行，只连本地假模型，不使用真实会话或 API 凭据。其中所有手动压缩都通过公开接口发起，和终端、桌面、网页的 `/compact` 是同一条路。通过的运行会删除自己的临时目录，失败的运行保留目录以便排查。各项结果见 `VERIFY.md`。
 
+`--provider-errors` 让假模型按智谱、OpenAI、Anthropic、Gemini 的原话和 HTTP 413 各拒绝一次，确认每种都转入分块并完成压缩。`--server-error` 让前两次摘要请求返回 500，确认第三次按退避重试并完成。`--rate-limit` 让前六次摘要请求返回 429，确认 OpenCode 的内部重发和插件的重试两层叠加后仍能完成。两个 `--disconnect-always` 模式要等满 10 次重试，各需约 90 秒。
+
 `--hold` 保留隔离服务和本地假模型，输出 `attach.json` 供真实终端测试：用 `opencode --server <url> --session <id>` 连接，环境变量 `OPENCODE_SERVER_PASSWORD` 取自隔离目录里 `server.log` 的服务密码。`--hold-native` 先停止测试服务，供 `opencode --standalone` 使用同一隔离环境。`--slow` 让每个摘要请求延迟 8 秒返回，便于观察压缩过程中的界面。
 
-核心文件：`src/server.ts`（压缩 hook）、`src/summary.ts`（超限分块与合并、断连重试）、`src/tokens.ts`（用量估算）、`src/prompt.ts`（模板）、`src/tui.tsx`（撤销与恢复命令）、`scripts/install.mjs`（安装器）。
+核心文件：`src/server.ts`（压缩 hook）、`src/summary.ts`（超限分块与合并）、`src/provider-error.ts`（超限识别，报错文字表照搬自 OpenCode）、`src/retry.ts`（出错重试）、`src/tokens.ts`（用量估算）、`src/prompt.ts`（模板）、`src/tui.tsx`（撤销与恢复命令）、`scripts/install.mjs`（安装器）。

@@ -1,3 +1,27 @@
+# 补齐原生的超限识别与重试策略（2026-12-26）
+
+在 OpenCode v2.6.7 验证，插件 SDK 依赖保持 2.0.26，版本仍为 0.3.0。起因：只要插件在 `compaction` hook 里设置了 `request.result`，OpenCode 就跳过自己之后的全部处理（`packages/core/src/session/compaction.ts` 的 `deliver`），包括缩减历史、请求重试、输出校验。此前插件只补了一部分：超限只认 5 种写法，重试只对断连做两次。本次按原生规则补齐，只改请求出错之后的处理，正常压缩的结果不变。
+
+- 改动前的实测（真实插件 + 假模型返回各家报错）：智谱 `Prompt 超长`、Anthropic “input length and `max_tokens` exceed context limit”、Gemini “input token count exceeds the maximum…”、HTTP 413 都认不出，压缩直接失败；HTTP 500 一次都不重试。
+- `npm run check`：类型检查通过，51 个测试通过（上一节 44 个）。新增覆盖：三张报错文字表；退避节奏 2、4、8、10…秒，采纳服务商的等待时间，上限 15 分钟；哪些类别重试、哪些只发一次；额度用完的英文和中文写法不重试；证书错误不重试；重试上限 10 次；重试的请求文字不变；用量只记成功的那一次；分块和合并各自重试、不重做已完成的部分；断连恢复后再遇超限仍转分块；退避等待中取消立即停止；重试计入 64 次调用上限。
+- 超限识别（`src/provider-error.ts`）：三张表用程序与 `packages/ai/src/provider-error.ts`（v2.6.7）逐条比对——超限 33 条、过大 11 条、排除 7 条，顺序一致、无缺漏；内联的 `400/413 (no body)` 规则相同。另加一条 Anthropic “input length … exceed context limit” 的写法，并把 HTTP 413 直接算作过大。加这一条的原因：原生靠错误代码 `request_too_large` 识别，插件拿到的错误里没有代码。
+- 插件收到的错误对象（实测）：`Generate.ProviderRequestError`，带 `reason`、`status`、`retryAfterMs`、`message`。`reason` 的取值和 `packages/core/src/generate.ts` 第 667–678 行的映射一致：超限和过大都是 `invalid_request`；额度用完和限流都是 `rate_limit`；输出无法解析是 `provider`。没有 HTTP 细节的请求错误是 `Generate.InvalidRequestError`，不带 `reason`。
+- 重试（`src/retry.ts`）：照搬 `packages/core/src/model-retry.ts`——从 2 秒起翻倍、单次最长 10 秒、最多重试 10 次，与服务商给的等待时间取较大者，上限 15 分钟。限流、过载、服务端错误、断连重试；认证失败、请求被拒、内容拦截不重试；`rate_limit` 类别里按文字认出额度用完的不重试，`provider` 类别里认出证书错误的不重试。
+- `bun scripts/smoke.ts` 共 23 个模式，全部在最终代码上通过：默认、`--auto`、`--fail`、`--auto --fail`、`--overflow`、`--auto --overflow`、`--overflow --overflow-fail`、`--auto --overflow --overflow-fail`、`--disconnect`、`--auto --disconnect --overflow`、`--disconnect --overflow`、`--disconnect --disconnect-always`、`--auto --disconnect --disconnect-always`、`--disconnect --disconnect-cancel`、`--auto --disconnect --disconnect-cancel`、`--background`、`--undo`、`--compaction-model`、`--provider-errors`、`--server-error`、`--rate-limit`、`--interrupt`、`--auto --interrupt`。其中 `--disconnect --overflow` 以前也跑过但没有列进清单。
+- `--provider-errors`：五个新会话，假模型分别按智谱、OpenAI Responses、Anthropic、Gemini 的原话和 HTTP 413 拒绝。每种都是整段历史的请求被拒绝恰好一次，随后 2 次分块、1 次合并，压缩记录完成且摘要是插件生成的，没有出现原生模板。
+- `--server-error`：前两次摘要请求返回 500，第三次成功。共 3 次请求，耗时 6045 毫秒（退避 2 + 4 秒），三次请求文字相同，压缩记录完成，用量等于成功那一次的估算，下一轮对话收到摘要。
+- `--rate-limit`：前六次摘要请求返回 429（`retry-after: 1`）。实测共 7 次请求、耗时 22581 毫秒，压缩完成。请求数多于插件自己的 2 次调用，是因为 OpenCode 在插件的每次调用内部，对被限流的请求还会再发最多 3 次（`ModelRetry.retryOneShot`，`packages/core/src/generate.ts` 第 198 行，上一轮探针实测单个 429 被请求 4 次、约 13 秒）。与两次实测相符的拆分是：第一次调用发出 4 次后失败，插件等 2 秒，第二次调用发出 3 次后成功。持续限流时按此推算最多 44 次请求、约 4 分钟才放弃；这个上限没有实测到结束。
+- `--disconnect --disconnect-always`、`--auto --disconnect --disconnect-always`：各 11 次请求（原来 3 次），分别用时 85 秒和 86 秒；没有成功的压缩记录，历史保留，手动压缩的失败记录带原因。
+- 与原生重试相比做不到的：额度用完只能按报错文字区分，区分不了的当限流重试；看不到超时，没有“超时最多重试 3 次”的限制；主机解析不到、没有路由这类网络错误没有单独的一小时预算；没有随机抖动；看不到 `x-should-retry` 响应头；模型输出无法解析时会当作服务端错误重试（原生不重试）。
+- 保持现状的两处：失败记录里的报错文字仍带 OpenCode 内部的调用栈（`session/runner/llm.ts` 第 203 行用 `Cause.pretty` 生成，上一轮实测五种抛错写法结果相同）；摘要被模型截断时发现不了。
+- 真实终端测试本次没有重做：改动不涉及终端界面。
+
+全部使用本地假模型和隔离会话，没有使用真实凭据或用户历史。未验证：v2.6.7 以外的运行时；真实服务商的报错文字（各家写法取自 OpenCode 源码里的表，用假模型原样返回）；持续限流到放弃的总时长。
+
+---
+
+以下为旧版本的验证记录。其中“断连重试”一节描述的“最多重试两次、分别等待 2 秒和 5 秒”已被 2026-12-26 的规则取代。
+
 # 后台接管所有压缩（2026-12-25）
 
 在 OpenCode v2.6.7 验证，插件 SDK 依赖保持 2.0.26。包名改为 `opencode-compact`，版本 0.3.0。移除了表单、进度栏、摘要质检和“传入压缩要求”，去掉了四个只供终端界面使用的开发依赖。

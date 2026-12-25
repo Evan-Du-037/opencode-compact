@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises"
-import { CONNECTION_RETRY_DELAYS, isConnectionLoss, waitForRetry } from "./retry.ts"
+import { isTooLarge } from "./provider-error.ts"
+import { MAX_RETRIES, isRetryable, retryAfterMs, retryDelay, waitForRetry } from "./retry.ts"
 import { estimateTokens, type Tokens } from "./tokens.ts"
 
 // Bound recovery work; a failed recovery never returns a partial summary.
@@ -14,12 +15,6 @@ type Piece = { source: string; start: number; end: number; text: string; role?: 
 type Quote = { source: string; text: string }
 type Draft = { summary: string; quotes?: readonly Quote[] }
 type Generate = (prompt: string, signal: AbortSignal) => Promise<string>
-
-/** Only affirmative provider overflow errors trigger splitting, never policy/auth/network errors. */
-export function isContextOverflow(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
-  return /\bcontext_length_exceeded\b|\bmaximum context length\b|\binput (?:exceeds|is longer than) (?:the )?context (?:window|length)\b|\bprompt is too long\b|\bexceeded (?:the )?model(?:'s)? context window\b/i.test(message)
-}
 
 function strings(value: unknown): string[] {
   if (typeof value === "string") return [value]
@@ -130,9 +125,8 @@ export async function summarizeHistory(input: {
         return text
       } catch (error) {
         input.signal.throwIfAborted()
-        const ms = CONNECTION_RETRY_DELAYS[attempt]
-        if (!isConnectionLoss(error) || ms === undefined || calls >= MAX_CALLS) throw error
-        await (input.wait ?? waitForRetry)(ms, input.signal)
+        if (attempt >= MAX_RETRIES || calls >= MAX_CALLS || !isRetryable(error)) throw error
+        await (input.wait ?? waitForRetry)(retryDelay(attempt, retryAfterMs(error)), input.signal)
       }
     }
   }
@@ -164,7 +158,7 @@ async function generateDraft(input: {
     return { summary: await call(`${input.prompt}\n\n<conversation-history>\n${JSON.stringify(messages)}\n</conversation-history>`) }
   } catch (error) {
     input.signal.throwIfAborted()
-    if (!isContextOverflow(error)) throw error
+    if (!isTooLarge(error)) throw error
   }
 
   const [fragmentRules, mergeRules] = await Promise.all([
@@ -189,7 +183,7 @@ async function generateDraft(input: {
     try { text = await call(prompt) }
     catch (error) {
       input.signal.throwIfAborted()
-      if (!isContextOverflow(error)) throw error
+      if (!isTooLarge(error)) throw error
       const split = depth < MAX_DEPTH ? splitPieces(parts) : undefined
       if (!split) throw exhausted()
       // Sequential, ordered calls keep cost/concurrency bounded and cancellation immediate.
@@ -218,7 +212,7 @@ async function generateDraft(input: {
       return [await call(`${input.prompt}\n\n${mergeRules}\n${JSON.stringify({ targetChars: target(summaries.join("\n").length), summaries })}`)]
     } catch (error) {
       input.signal.throwIfAborted()
-      if (!isContextOverflow(error)) throw error
+      if (!isTooLarge(error)) throw error
       if (depth >= MAX_DEPTH) throw exhausted()
       if (summaries.length > 1) {
         const middle = Math.ceil(summaries.length / 2)

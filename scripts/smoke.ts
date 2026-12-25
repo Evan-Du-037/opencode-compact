@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url"
 import { createServer } from "node:http"
 import { OpenCode } from "@opencode/client"
 import { redoCompact, undoCompact } from "../src/compact.ts"
+import { MAX_RETRIES } from "../src/retry.ts"
 import { estimateTokens } from "../src/tokens.ts"
 
 // Every manual compaction below goes through the public session API, the same path as /compact in the
@@ -25,6 +26,9 @@ const disconnectAlways = argv.includes("--disconnect-always")
 const disconnectCancel = argv.includes("--disconnect-cancel")
 const undoTest = argv.includes("--undo")
 const compactionModel = argv.includes("--compaction-model")
+const providerErrors = argv.includes("--provider-errors")
+const serverErrors = argv.includes("--server-error")
+const rateLimit = argv.includes("--rate-limit")
 const interrupt = argv.includes("--interrupt")
 const slow = argv.includes("--slow") || interrupt
 const hold = argv.includes("--hold") || argv.includes("--hold-native")
@@ -38,6 +42,18 @@ let disconnectPrompt: string | undefined
 let resetCount = 0
 let fragments = 0
 let aborted = 0
+// How five providers word a refusal of a request that is too large to take. OpenCode reads each as too large and
+// resends less; the plugin must read them the same way.
+const PROVIDER_REJECTIONS: Record<string, [number, object]> = {
+  zhipu: [400, { error: { code: "1261", message: "Prompt 超长" } }],
+  "openai-responses": [400, { error: { message: "Your input exceeds the context window of this model. Please adjust your input and try again.", type: "invalid_request_error", code: null } }],
+  anthropic: [400, { type: "error", error: { type: "request_too_large", message: "input length and `max_tokens` exceed context limit: 210000 + 32000 > 200000" } }],
+  gemini: [400, { error: { code: 400, message: "The input token count exceeds the maximum number of tokens allowed (1000000 vs 65536).", status: "INVALID_ARGUMENT" } }],
+  "payload-too-large": [413, { error: { message: "Request entity too large" } }],
+}
+const providerHits: string[] = []
+let serverFaults = 0
+let rateLimited = 0
 
 const sse = (id: string, text: string, usage: object) => [
   { id, object: "chat.completion.chunk", model: "test", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
@@ -67,6 +83,11 @@ const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   const usage = { prompt_tokens: promptTokens, completion_tokens: 30, total_tokens: promptTokens + 30 }
   if (backgroundTest && compact) await gate
   const prompt = (body.messages ?? []).map((m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((p: any) => p.text ?? "").join("\n")).join("\n")
+  // Only the whole-history request carries the history tag; the split and merge requests that follow are answered.
+  const variant = providerErrors && compact && prompt.includes("<conversation-history>") ? prompt.match(/变体=([\w-]+)/)?.[1] : undefined
+  if (variant) { providerHits.push(variant); const [status, payload] = PROVIDER_REJECTIONS[variant]!; return Response.json(payload, { status }) }
+  if (serverErrors && compact && serverFaults < 2) { serverFaults++; return Response.json({ error: { message: "internal server error" } }, { status: 500 }) }
+  if (rateLimit && compact && rateLimited < 6) { rateLimited++; return Response.json({ error: { message: "Rate limit reached", type: "rate_limit_error" } }, { status: 429, headers: { "retry-after": "1" } }) }
   if (overflow && compact && prompt.length > 7000) return Response.json({ error: { code: "context_length_exceeded", message: "context_length_exceeded: Your input exceeds the context window of this model." } }, { status: 400 })
   const fragment = compact && prompt.includes("[compact-stage: fragment]")
   if (disconnect && compact) {
@@ -214,7 +235,7 @@ try {
         await Bun.sleep(2300)
         assert(resetCount === 1, "Sent another request after cancellation")
       } else {
-        assert(resetCount === 3 && attemptOf.get(disconnectPrompt) === 3, "Persistent failure exceeded the retry bound")
+        assert(resetCount === MAX_RETRIES + 1 && attemptOf.get(disconnectPrompt) === MAX_RETRIES + 1, `Persistent failure exceeded the retry bound: ${resetCount}`)
         if (!auto) assert(String((await record())?.error?.message).length > 0, "Missing failure reason on the compaction record")
       }
     } else {
@@ -234,6 +255,57 @@ try {
     assert((await info()).model?.providerID === "mock", "Compaction changed the session model")
     assert((await record())?.status === "completed", "Compaction did not complete")
     console.log("PASS the summary uses the configured compaction model and leaves the session model alone")
+  } else if (providerErrors) {
+    for (const name of Object.keys(PROVIDER_REJECTIONS)) {
+      // Long enough to split even if it arrives as a single message.
+      const text = `变体=${name} ` + "历史事实 ABC 中文🙂。".repeat(60)
+      const own = await client.session.create({ title: `Provider refusal: ${name}`, location: { directory } })
+      await client.session.switchModel({ sessionID: own.id, model: { providerID: "mock", id: "test" } })
+      await client.session.prompt({ sessionID: own.id, text }); await client.session.wait({ sessionID: own.id })
+      const from = requests.length
+      await client.session.compact({ sessionID: own.id }); await client.session.wait({ sessionID: own.id })
+      const mine = custom(from)
+      const whole = mine.filter(r => promptText(r).includes("<conversation-history>"))
+      const split = mine.filter(r => JSON.stringify(r).includes("[compact-stage: fragment]")).length
+      const merged = mine.filter(r => JSON.stringify(r).includes("[compact-stage: merge]")).length
+      const checkpoint: any = (await client.session.context({ sessionID: own.id })).find((m: any) => m.type === "compaction")
+      assert(whole.length === 1 && mine[0] === whole[0] && promptText(whole[0]).includes(`变体=${name}`), `${name}: the whole history was not the first request (${mine.length} requests)`)
+      assert(providerHits.filter(hit => hit === name).length === 1, `${name}: the refusal was answered ${providerHits.filter(hit => hit === name).length} times`)
+      assert(split >= 2 && merged >= 1, `${name}: did not split and merge (${split} fragments, ${merged} merges)`)
+      assert(checkpoint?.status === "completed" && checkpoint.summary.includes(summaryText), `${name}: compaction did not complete: ${JSON.stringify(checkpoint?.error ?? checkpoint).slice(0, 400)}`)
+      console.log(`  ${name}: refused once, ${split} fragments, ${merged} merge, completed`)
+    }
+    noNative()
+    console.log("PASS each provider's too-large refusal splits the history and the summary completes")
+  } else if (serverErrors) {
+    const count = requests.length, started = Date.now()
+    await compactNow()
+    const mine = custom(count)
+    assert(mine.length === 3 && serverFaults === 2, `Expected three summary requests after two server faults, got ${mine.length} requests and ${serverFaults} faults`)
+    const elapsed = Date.now() - started
+    assert(elapsed >= 5500, `Retries did not back off: ${elapsed} ms`)
+    assert(new Set(mine.map(promptText)).size === 1, "Retry changed the request")
+    const checkpoint = await record()
+    assert(checkpoint?.status === "completed" && checkpoint.summary.includes(summaryText), `Compaction did not complete after the faults cleared: ${JSON.stringify(checkpoint?.error ?? checkpoint).slice(0, 400)}`)
+    assert(checkpoint.tokens.input === estimateTokens(promptText(mine[0])) && checkpoint.tokens.output === estimateTokens(summaryText), `Failed attempts were reported as usage: ${JSON.stringify(checkpoint.tokens)}`)
+    await say("继续讨论 GC。")
+    assert(JSON.stringify(requests.at(-1)).includes("测试摘要"), "Continuation missing the checkpoint")
+    console.log(`PASS two server faults are retried with backoff (${elapsed} ms) and the summary completes`)
+  } else if (rateLimit) {
+    // OpenCode resends a refused request inside each plugin call as well, so a throttle meets two layers of retry.
+    const count = requests.length, started = Date.now()
+    await compactNow()
+    const mine = custom(count)
+    const elapsed = Date.now() - started
+    console.log(`  summary requests=${mine.length}, throttled=${rateLimited}, elapsed=${elapsed} ms`)
+    assert(mine.length === 7 && rateLimited === 6, `Expected seven summary requests after six refusals, got ${mine.length} and ${rateLimited}`)
+    assert(elapsed >= 20000, `Retries did not back off: ${elapsed} ms`)
+    assert(new Set(mine.map(promptText)).size === 1, "Retry changed the request")
+    const checkpoint = await record()
+    assert(checkpoint?.status === "completed" && checkpoint.summary.includes(summaryText), `Compaction did not complete after the throttle lifted: ${JSON.stringify(checkpoint?.error ?? checkpoint).slice(0, 400)}`)
+    assert(checkpoint.tokens.input === estimateTokens(promptText(mine[0])) && checkpoint.tokens.output === estimateTokens(summaryText), `Refused attempts were reported as usage: ${JSON.stringify(checkpoint.tokens)}`)
+    noNative()
+    console.log(`PASS a throttle is retried on both layers until the summary completes (${elapsed} ms)`)
   } else if (overflow) {
     const count = requests.length
     if (auto) await say("继续测试自动压缩。")
