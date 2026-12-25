@@ -60,3 +60,12 @@ test("display distinguishes elapsed time and stage from estimated completion", (
  expect(activityBar(0)).not.toBe(activityBar(500))
  expect(activityBar(0)).not.toContain("%")
 })
+test("the review stage is labelled and reported like any other stage", () => {
+  const store = createProgressStore(() => 0)
+  store.begin("s", "r", "manual")
+  store.update("s", "r", { phase: "reviewing", calls: 2, completedFragments: 3, mergeRound: 1 })
+  expect(store.get("s")).toMatchObject({ phase: "reviewing", calls: 2, completedFragments: 3, mergeRound: 1 })
+  expect(progressLabel(store.get("s")!)).toBe("模型正在质检摘要")
+  store.finish("s", "r", "complete")
+  expect(progressLabel(store.get("s")!)).toBe("摘要已生成")
+})

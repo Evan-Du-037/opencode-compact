@@ -31,19 +31,22 @@ export default Plugin.define({
       const runID = task?.id ?? randomUUID()
       // Background precomputation uses this hook without opening a compaction
       // record. Only publish progress for an admitted, foreground compaction.
-      // Older runtimes may also open auto records after the hook; their summary
-      // still runs, but cannot be identified as foreground at this point.
+      // Older runtimes may also open auto records after the hook; such a summary
+      // still runs, but is handled like a background one: no progress and no idle
+      // monitor, though it is still cancelled when the plugin is released.
       const visible = task !== undefined || marker !== undefined
       if (visible) progress.begin(request.sessionID, runID, task ? "manual" : "auto")
       const controller = task?.controller ?? new AbortController()
-      const monitor = task ? undefined : new AbortController()
+      if (!task) automatic.add(controller)
+      // A foreground automatic summary runs while the session is busy, so a stopped
+      // runner must also cancel its transient request. Background precomputation
+      // starts on an idle boundary: waiting for idle there would cancel it at once.
+      const monitor = visible && !task ? new AbortController() : undefined
       if (monitor) {
-        automatic.add(controller)
-        // A stopped runner must also cancel its transient automatic-summary request.
         void ctx.session.wait({ sessionID: request.sessionID }, { signal: monitor.signal })
           .then(() => {
             if (monitor.signal.aborted) return
-            if (visible) progress.finish(request.sessionID, runID, "cancelled")
+            progress.finish(request.sessionID, runID, "cancelled")
             controller.abort()
           })
           .catch(() => {})

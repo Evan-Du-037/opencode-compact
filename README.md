@@ -1,6 +1,6 @@
 # OpenCode Compact 交接表单
 
-适配 **OpenCode v2.0.26 终端界面**，使用公开插件接口，不修改 OpenCode 源码。v1 用户请使用仓库历史中的旧版本。
+适配 **OpenCode v2 终端界面**（最近在 v2.6.7 验证），使用公开插件接口，不修改 OpenCode 源码。v1 用户请使用仓库历史中的旧版本。
 
 输入 `/compact` 或 `/summarize` 后，在一个多行输入框中直接写下本次压缩要求。可以描述后续重点、哪些历史需要保留原文、哪些可以省略，无需按固定栏目填写。
 
@@ -18,7 +18,7 @@
 
 在空闲会话输入 `/undo-compact` 会回退到最近一次成功压缩之前，暂时撤下该次压缩的摘要和之后的所有消息。发出新消息或再次压缩前，可以用 `/redo-compact` 恢复摘要及后续消息。这两种操作都会确认回退，此后 `/redo-compact` 会拒绝恢复。操作范围是会话记录，有排队任务时需等它们结束。
 
-在支持后台预生成的 OpenCode 版本中，可以设置 `compaction.background: false` 关闭后台预生成，达到阈值后的正式自动压缩仍由 `compaction.auto` 控制。
+在支持后台预生成的 OpenCode 版本中，可以设置 `compaction.background: false` 关闭后台预生成，达到阈值后的正式自动压缩仍由 `compaction.auto` 控制。后台预生成同样用本模板生成摘要，但不显示进度栏，也不产生压缩记录；摘要生成期间可以继续发送新消息。
 
 留空或只输入空白时，完全省略“用户提示”区块；仍使用模板的通用要求，包括“摘要必须连贯、自洽、自成一体”。自动压缩也使用这个模板的通用要求，不弹输入框、不读取草稿，也不复用上次手动输入。触发阈值与 `compaction.auto` 开关仍由 OpenCode 控制。
 
@@ -67,7 +67,7 @@
 
 ## 安装和 v1 迁移
 
-需要 Node.js、npm 和 OpenCode v2.0.26：
+需要 Node.js、npm 和 OpenCode v2.6.7：
 
 ```bash
 cd ~/Tools/opencode-compact
@@ -85,13 +85,13 @@ bash install.sh --uninstall
 bash install.sh --config-dir /tmp/opencode-compact-config
 ```
 
-依赖锁定到测试版本；其他 2.x 可加 `--allow-untested` 自行验证。Web/桌面聊天界面不包含这个终端表单。远程连接需要服务端与终端两侧都能加载插件，模板位于服务端。
+安装脚本只放行已验证的 OpenCode 版本；其他 2.x 可加 `--allow-untested` 自行验证。SDK 开发依赖仍锁定在 2.0.26。Web/桌面聊天界面不包含这个终端表单。远程连接需要服务端与终端两侧都能加载插件，模板位于服务端。
 
 ## v2 实现与边界
 
 1. TUI 接管手动 `session.compact` 命令，提交时通过 `ui.model.current()` 读取当前选择，并通过 v2 RPC 发送单次输入和模型选择。
 2. 后端读取模板，生成唯一请求 ID，通过 `session.switchModel` 提交模型选择后调用原生 `session.compact`。未携带模型的旧客户端沿用会话模型。
-3. `session.hook("compaction")` 区分手动与自动压缩：手动表单请求必须匹配记录 ID，自动压缩每次重新读取模板并传入空提示。v2.0.26 的自动压缩记录在 hook 之后才创建，因此此时没有运行中的手动记录也属于自动路径。自动压缩不会消耗排队中的手动要求；其他入口的手动原生压缩仍沿用默认行为。
+3. `session.hook("compaction")` 区分手动与自动压缩：手动表单请求必须匹配记录 ID，自动压缩每次重新读取模板并传入空提示。hook 时没有运行中的手动记录就按自动路径处理：v2.0.26 的自动压缩记录在 hook 之后才创建；v2.6.7 中记录在 hook 之前已经存在，因此自动压缩也显示进度。后台预生成不创建记录，不显示进度，也不安装“会话空闲即取消”的监视器。自动压缩不会消耗排队中的手动要求；其他入口的手动原生压缩仍沿用默认行为。
 4. v2 在 hook 后追加固定摘要模板。因此插件使用公开的 `generate.text` 接口，以模板和 hook 提供的历史生成一次摘要，再设置 `request.result`，跳过原生的额外模型调用。手动表单的显式模型选择优先；自动压缩及未携带模型的旧客户端使用 hook 提供的压缩模型。
 5. OpenCode 负责触发自动压缩、写入记录、保留近期上下文和恢复后续执行。手动请求由 RPC 等待完成，TUI 随后显示结果；自动压缩不依赖表单或 RPC。无需 v1 的文件握手、后台实例 ID 或收据文件。
 
@@ -102,7 +102,7 @@ bash install.sh --config-dir /tmp/opencode-compact-config
 - 历史范围由 OpenCode 选择；已被原生裁剪或截断的内容无法恢复。原文定位和逐字保留依赖模型遵循提示。
 - v2 仍可能在摘要旁保留近期消息；“省略某内容”只控制摘要取舍，不删除历史数据库。
 - 手动模板在提交时读取，自动模板在触发时读取；历史在原生压缩实际执行时选取。填写期间会话变化时，使用执行时的历史。
-- v2.0.26 的 `generate.text` 只返回文本，不返回 token 用量、费用或结束原因。因此手动和自动自定义摘要的用量都不会计入原生会话统计，也无法通过该接口额外校验输出截断。服务商仍会正常计费。
+- `generate.text` 只返回文本（v2.0.26 与 v2.6.7 相同），不返回 token 用量、费用或结束原因。因此手动和自动自定义摘要的用量都不会计入原生会话统计，也无法通过该接口额外校验输出截断。服务商仍会正常计费。
 - 自定义摘要仍绕过原生摘要模板校验及其删减历史重试，由本插件处理超限分块恢复。无法恢复时手动请求保留草稿，自动请求停止当前执行；此前已完成的模型调用仍会计费。分层摘要存在信息损失，JSON 结构和原文匹配校验不能证明模型概括完整、正确。
 - 开始后可使用 OpenCode 原生中止；等待结束或插件退出时会取消尚未完成的生成请求。已完成调用无法撤回。
 
@@ -126,8 +126,16 @@ bun scripts/smoke.ts --disconnect --disconnect-always
 bun scripts/smoke.ts --auto --disconnect --disconnect-always
 bun scripts/smoke.ts --disconnect --disconnect-cancel
 bun scripts/smoke.ts --auto --disconnect --disconnect-cancel
+bun scripts/smoke.ts --no-review
+bun scripts/smoke.ts --review-edit
+bun scripts/smoke.ts --review-format
+bun scripts/smoke.ts --auto --review-reject
+bun scripts/smoke.ts --quality-undo
+bun scripts/smoke.ts --background
 bun scripts/smoke.ts --hold
 ```
+
+`--review-*`、`--no-review` 和 `--quality-undo` 覆盖摘要质检与压缩回退/恢复，`--background` 覆盖后台预生成。各项验证结果见 `VERIFY.md`。
 
 `--hold` 保留隔离服务和本地假模型，输出 `attach.json` 供真实 TUI 测试；`--hold-native` 先停止测试服务，供使用同一隔离环境的 `opencode --standalone` 启动测试。测试不使用真实会话或 API 凭据。
 

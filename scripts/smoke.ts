@@ -187,10 +187,15 @@ try {
   assert((await status()).progress===null,"Background summary appeared as active compaction")
   const before=await client.session.context({sessionID:session.id})
   assert(!before.some(m=>m.type==="compaction"),"Unexpected foreground compaction record")
+  // A new turn must not wait for the background summary that is still blocked.
+  const count=requests.length
+  await client.session.prompt({sessionID:session.id,text:"后台摘要生成期间的新消息。"})
+  await client.session.wait({sessionID:session.id})
+  assert(requests.length>count,"A new turn waited for the background summary")
   releaseProgress()
   await Bun.sleep(300)
   assert((await status()).progress===null,"Background summary flashed terminal progress")
-  console.log("PASS background summary has no foreground progress or compaction record")
+  console.log("PASS background summary has no foreground progress or compaction record and does not block a new turn")
  } else if(disconnect) {
   const work = (auto
    ? client.session.prompt({sessionID:session.id,text:"触发自动压缩。"}).then(()=>client.session.wait({sessionID:session.id}))

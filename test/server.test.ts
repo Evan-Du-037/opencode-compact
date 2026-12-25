@@ -199,6 +199,35 @@ test("a background generation failure cannot flash failed compaction progress", 
  expect((await f.progress()).progress).toBeNull()
  await f.cleanup?.()
 })
+test("a background summary neither waits for an idle session nor is cancelled by one", async () => {
+ const f = await fixture("before_auto")
+ let waits = 0
+ // An idle session resolves wait() at once, as on a background precompute boundary.
+ f.ctx.session.wait = async () => { waits++ }
+ expect((await f.invoke()).result.summary).toBe("摘要")
+ expect(waits).toBe(0)
+ expect(f.generated).toHaveLength(1)
+ await f.cleanup?.()
+})
+test("a stopped runner still cancels a foreground automatic summary", async () => {
+ const f = await fixture("auto")
+ let started!: () => void, idle!: () => void
+ const ready = new Promise<void>(resolve => { started = resolve })
+ f.ctx.session.wait = (_: any, options: { signal: AbortSignal }) => new Promise<void>(resolve => {
+  options.signal.addEventListener("abort", () => resolve(), { once: true })
+  idle = resolve
+ })
+ f.ctx.generate.text = (_: any, options: { signal: AbortSignal }) => new Promise((_, reject) => {
+  options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true })
+  started()
+ })
+ const result = f.invoke().catch(error => error)
+ await ready
+ idle()
+ expect((await result).name).toBe("AbortError")
+ expect((await f.progress()).progress.phase).toBe("cancelled")
+ await f.cleanup?.()
+})
 test("a failed generation has a terminal progress state", async () => {
  const f = await fixture()
  f.ctx.generate.text = async () => { throw new Error("provider failed") }

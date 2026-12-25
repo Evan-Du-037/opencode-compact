@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Per-compaction prompt and form for OpenCode 2.0.26",
+  "description": "Per-compaction prompt and form for OpenCode 2.x (verified on 2.6.7)",
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",

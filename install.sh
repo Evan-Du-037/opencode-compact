@@ -6,8 +6,9 @@ command -v npm >/dev/null || { echo '需要 npm。' >&2; exit 1; }
 if [[ " ${*:-} " != *' --uninstall '* && " ${*:-} " != *' --check '* ]]; then
   command -v opencode >/dev/null || { echo '未找到 opencode。' >&2; exit 1; }
   COMPACT_VERSION="$(opencode --version | sed 's/^opencode v//')"
-  if [[ "$COMPACT_VERSION" != '2.0.26' && " ${*:-} " != *' --allow-untested '* ]]; then
-    echo "当前 OpenCode 为 $COMPACT_VERSION；此插件针对 2.0.26 验证。要自行测试其他 2.x 版本，请加 --allow-untested。" >&2
+  COMPACT_TESTED='2.6.7'
+  if [[ "$COMPACT_VERSION" != "$COMPACT_TESTED" && " ${*:-} " != *' --allow-untested '* ]]; then
+    echo "当前 OpenCode 为 $COMPACT_VERSION；此插件针对 $COMPACT_TESTED 验证。要自行测试其他 2.x 版本，请加 --allow-untested。" >&2
     exit 1
   fi
   if [[ "$COMPACT_VERSION" != 2.* ]]; then
