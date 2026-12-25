@@ -1,3 +1,25 @@
+# 后台接管所有压缩（2026-12-25）
+
+在 OpenCode v2.6.7 验证，插件 SDK 依赖保持 2.0.26。包名改为 `opencode-compact`，版本 0.3.0。移除了表单、进度栏、摘要质检和“传入压缩要求”，去掉了四个只供终端界面使用的开发依赖。
+
+- `npm run check`：类型检查通过，44 个测试通过。覆盖：手动、自动、后台三种来源都使用插件模板和 OpenCode 选定的模型；用量估算等于全部已完成请求与回复的估算之和，失败和放弃的调用不计入；空摘要、模型错误、模板缺失都带着原因失败且不留下结果；自定义模板路径每次重新读取；前台压缩在会话空闲时停止生成，后台预生成不等待空闲，读不到历史时照常生成；撤销与恢复的边界。超限分块、断连重试的测试随返回值结构调整后保留。
+- `bun scripts/smoke.ts` 共 19 个模式，全部通过：默认、`--auto`、`--fail`、`--auto --fail`、`--overflow`、`--auto --overflow`、`--overflow --overflow-fail`、`--auto --overflow --overflow-fail`、`--disconnect`、`--auto --disconnect --overflow`、`--disconnect --disconnect-always`、`--auto --disconnect --disconnect-always`、`--disconnect --disconnect-cancel`、`--auto --disconnect --disconnect-cancel`、`--background`、`--undo`、`--compaction-model`、`--interrupt`、`--auto --interrupt`。
+- 手动压缩现在通过 `client.session.compact` 发起，与终端、桌面、网页的原生 `/compact` 是同一条路：恰好一次摘要请求，不含原生模板和“用户提示”段落，使用会话模型。压缩记录上的用量与估算值逐项相等，会话总量恰好增加这一笔。在空闲会话上发起的手动压缩没有被“会话空闲即取消”的监视器中止。
+- 失败：压缩记录为失败状态，原因包含假模型返回的文字；只有一次请求，没有回退到原生模板；原始历史保留，随后可以重新压缩。自动压缩失败时停止执行，不写入成功记录。
+- `--compaction-model`：配置了 compaction agent 的模型时，摘要请求发往该模型及其端点，会话模型不变。
+- `--interrupt`、`--auto --interrupt`：摘要请求延迟 8 秒，期间调用原生中止；假模型观察到请求被取消，没有成功的压缩记录，历史保留。
+- `--background`：后台预生成的请求使用插件模板，不产生压缩记录，被阻塞期间的新消息照常完成。
+- `--undo`：暂存回退再取消后对话逐字恢复；再次回退并发送新消息后，模型收到回退前的历史，此时 `/redo-compact` 被拒绝且不改动对话。
+- 真实 110×32 PTY（`--hold --slow` 隔离服务 + `opencode --server`）：输入 `/compact` 时，命令列表里是原生的 Compact session，另有 `/undo-compact`、`/redo-compact`。回车后只有 OpenCode 原生的压缩动画，没有表单、进度条或提示文字。完成后一行为 `Compaction · 491 in · 23 out`，下接摘要。`/undo-compact` 提示“已回退到压缩前”，`/redo-compact` 提示“已取消压缩回退”并恢复压缩行。Ctrl+X C 直接触发原生压缩。服务端核对：一条已完成的压缩记录，用量 491/23，会话总量从 200/30 增加到 691/53，没有待确认的回退。
+- 用量估算的依据：用 OpenAI 的 o200k、cl100k 和 Anthropic 的分词器，对中文说明文、中英混合文本、英文、代码和 JSON 计数。OpenCode 的字符数 ÷ 4 对中文和混合文本低估 2.4 至 3.8 倍；中文字按 1 个 token、其余按 4 个字符计之后，中文和混合文本的误差在 −26% 到 +11% 之间，英文和代码的结果不变。GLM、MiniMax 没有公开的本地分词器，没有测。
+- 与原生的两处差别：压缩进行中没有实时摘要文字，因为插件接口只能订阅事件、不能发送；用量是估算值，因为 `generate.text` 只返回文本。OpenCode 的会话级 `session.generate` 能带回真实用量，但它会把整个会话的上下文和工具定义一起发给模型，用量也记在别的名目下，所以没有采用。
+
+全部使用本地假模型和隔离会话，没有使用真实凭据或用户历史。未验证：v2.6.7 以外的运行时；真实模型下的摘要质量；桌面端压缩时的实际画面，按源码推断与终端相同；GLM、MiniMax 分词器下的估算误差。另外，`opencode.json` 里已有的 `"review": false` 不再有任何作用，留在配置里没有影响。
+
+---
+
+以下为旧版本的验证记录。其中表单、进度栏、摘要质检和“传入压缩要求”相关的内容在 2026-12-25 已移除，保留下来只作历史参考。
+
 # 摘要质检、压缩回退与后台预生成（2026-12-25）
 
 在 OpenCode v2.6.7 验证，插件 SDK 依赖保持 2.0.26。安装脚本的版本门禁由 2.0.26 改为 2.6.7；README 补充 smoke 模式和后台预生成说明。

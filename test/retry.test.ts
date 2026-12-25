@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { isConnectionLoss, waitForRetry } from "../src/retry.ts"
 import { summarizeHistory } from "../src/summary.ts"
-import type { SummaryProgress } from "../src/progress.ts"
+import { estimateTokens } from "../src/tokens.ts"
 
 const reset = () => new Error("Generate.ProviderRequestError: Connection lost while reading the response: ECONNRESET: The socket connection was closed unexpectedly.")
 const messages = [{ role: "user", content: "first history" }, { role: "user", content: "second history" }]
@@ -15,19 +15,19 @@ test("only affirmative connection loss errors qualify, including wrapped socket 
   for (const error of [circular, new Error("network error"), new Error("401 Unauthorized"), new Error("429 rate limit"), new Error("System detected potentially unsafe or sensitive content"), overflow(), new Error("request timed out"), new DOMException("Aborted", "AbortError")]) expect(isConnectionLoss(error)).toBe(false)
 })
 
-test("same request retries twice with bounded backoff and visible progress, then succeeds", async () => {
-  const prompts: string[] = [], delays: number[] = [], updates: SummaryProgress[] = []
-  expect(await summarizeHistory({ ...base(), onProgress: p => updates.push(p), wait: async ms => { delays.push(ms) }, generate: async p => {
+test("same request retries twice with bounded backoff, then succeeds and reports its usage once", async () => {
+  const prompts: string[] = [], delays: number[] = []
+  const result = await summarizeHistory({ ...base(), wait: async ms => { delays.push(ms) }, generate: async p => {
     prompts.push(p)
     if (prompts.length < 3) throw reset()
     return "complete summary"
-  } })).toBe("complete summary")
+  } })
+  expect(result.summary).toBe("complete summary")
   expect(prompts).toHaveLength(3)
   expect(new Set(prompts).size).toBe(1)
   expect(delays).toEqual([2000, 5000])
-  expect(updates.filter(p => p.retry?.retryAt).map(p => p.retry?.attempt)).toEqual([1, 2])
-  expect(updates.filter(p => p.retry && !p.retry.retryAt).map(p => p.calls)).toEqual([2, 3])
-  expect(updates.at(-1)?.retry).toBeUndefined()
+  expect(result.tokens.input).toBe(estimateTokens(prompts[0]))
+  expect(result.tokens.output).toBe(estimateTokens("complete summary"))
 })
 
 test("persistent disconnection stops after three attempts and preserves original error", async () => {
@@ -39,8 +39,7 @@ test("persistent disconnection stops after three attempts and preserves original
 
 test("a later chunk and merge retry independently without regenerating completed chunks", async () => {
   const counts = new Map<string, number>()
-  const updates: SummaryProgress[] = []
-  const result = await summarizeHistory({ ...base(), onProgress: p => updates.push(p), generate: async p => {
+  const result = await summarizeHistory({ ...base(), generate: async p => {
     const count = (counts.get(p) ?? 0) + 1; counts.set(p, count)
     if (p.includes("<conversation-history>")) throw overflow()
     const data = payload(p)
@@ -53,17 +52,17 @@ test("a later chunk and merge retry independently without regenerating completed
     if (count < 3) throw reset()
     return "merged"
   } })
-  expect(result).toBe("merged")
+  expect(result.summary).toBe("merged")
   expect([...counts.values()]).toEqual([1, 1, 3, 3])
-  expect(updates.filter(p => p.phase === "fragment" && p.retry).every(p => p.completedFragments === 1)).toBe(true)
 })
 
 test("overflow after transport recovery still splits, while a policy error stops immediately", async () => {
   let full = 0
-  expect(await summarizeHistory({ ...base(), generate: async p => {
+  const result = await summarizeHistory({ ...base(), generate: async p => {
     if (p.includes("<conversation-history>")) { if (++full === 1) throw reset(); throw overflow() }
     return payload(p).pieces ? JSON.stringify({ summary: "part", quotes: [] }) : "final"
-  } })).toBe("final")
+  } })
+  expect(result.summary).toBe("final")
   expect(full).toBe(2)
   let calls = 0
   await expect(summarizeHistory({ ...base(), generate: async () => {
