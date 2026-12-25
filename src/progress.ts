@@ -1,5 +1,5 @@
 export type SummaryProgress = {
-  phase: "generating" | "splitting" | "fragment" | "merge"
+  phase: "generating" | "splitting" | "fragment" | "merge" | "reviewing"
   calls: number
   completedFragments: number
   mergeRound: number
@@ -61,6 +61,7 @@ export function progressLabel(p: CompactProgress, now = Date.now()): string {
   switch (p.phase) {
     case "waiting": return "等待压缩开始"
     case "generating": return "模型正在生成摘要"
+    case "reviewing": return "模型正在质检摘要"
     case "splitting": return "输入过长，正在继续分段"
     case "fragment": return `正在分块压缩 · 已完成 ${p.completedFragments} 段`
     case "merge": return `正在合并摘要 · 第 ${p.mergeRound} 轮 · 已压缩 ${p.completedFragments} 段`

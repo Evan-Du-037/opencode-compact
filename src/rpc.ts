@@ -10,7 +10,7 @@ export const compactRpc = Rpc.define({
         { type: "null" },
         { type: "object", properties: {
           runID: { type: "string" }, mode: { type: "string", enum: ["manual", "auto"] },
-          phase: { type: "string", enum: ["waiting", "generating", "splitting", "fragment", "merge", "complete", "failed", "cancelled"] },
+          phase: { type: "string", enum: ["waiting", "generating", "splitting", "fragment", "merge", "reviewing", "complete", "failed", "cancelled"] },
           startedAt: { type: "number" }, endedAt: { type: "number" }, calls: { type: "number" },
           completedFragments: { type: "number" }, mergeRound: { type: "number" },
           retry: { type: "object", properties: {

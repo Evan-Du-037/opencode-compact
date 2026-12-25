@@ -2,7 +2,7 @@ import { test, expect } from "bun:test"
 import { mkdtemp, readFile, writeFile, readdir, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
-import { parse } from "jsonc-parser"
+import { applyEdits, modify, parse } from "jsonc-parser"
 
 test("installer preserves JSONC and unrelated plugins; repeat install and uninstall are safe", async () => {
   const root = await mkdtemp(join(tmpdir(), "compact-install-"))
@@ -13,12 +13,16 @@ test("installer preserves JSONC and unrelated plugins; repeat install and uninst
   }
   try {
     await writeFile(join(root, "opencode.jsonc"), '{\n  // keep my comment\n  "plugins": ["existing-plugin"],\n  "model": "mine/test",\n}\n')
-    await run(); await run()
+    await run()
+    const installed = await readFile(join(root, "opencode.jsonc"), "utf8")
+    await writeFile(join(root, "opencode.jsonc"), applyEdits(installed, modify(installed, ["plugins", 1, "options"], { review: false }, {})))
+    await run()
     const text = await readFile(join(root, "opencode.jsonc"), "utf8")
     expect(text).toContain("// keep my comment")
     const cfg = parse(text)
     expect(cfg.plugins.length).toBe(2)
     expect(cfg.plugins[0]).toBe("existing-plugin")
+    expect(cfg.plugins[1].options).toEqual({ review: false })
     expect(cfg.model).toBe("mine/test")
     expect((await readdir(root)).some(name => name.includes("bak-compact"))).toBe(true)
     await run("--uninstall")
@@ -45,9 +49,14 @@ test("uninstall also removes a previous registration in a lower-precedence JSON 
   }
   try {
     await run()
+    const file = join(root, "opencode.json")
+    const config = parse(await readFile(file, "utf8"))
+    config.plugins[0].options = { review: false }
+    await writeFile(file, JSON.stringify(config))
     await writeFile(join(root, "opencode.jsonc"), '{"plugins":["other"]}\n')
     await run()
     expect(parse(await readFile(join(root, "opencode.json"), "utf8")).plugins).toBeUndefined()
+    expect(parse(await readFile(join(root, "opencode.jsonc"), "utf8")).plugins[1].options).toEqual({ review: false })
     await run("--uninstall")
     expect(parse(await readFile(join(root, "opencode.jsonc"), "utf8")).plugins).toEqual(["other"])
   } finally { await rm(root, { recursive: true, force: true }) }

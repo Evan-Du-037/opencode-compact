@@ -5,6 +5,8 @@ type Mode = "manual" | "auto" | "before_auto" | "other" | "queued_auto"
 async function fixture(mode: Mode = "manual", reply = "摘要", options = {}) {
   let hook: any, rpc: any, id = "", used = false
   const generated: any[] = []
+  const reviews: any[] = []
+  const reviewPass = JSON.stringify({ accepted: true, feedback: "" })
   const selections: any[] = [], admissions: any[] = []
   const request = () => ({ sessionID: "s", model: { providerID: "test", id: "m" }, messages: [{ role: "user", content: "previous checkpoint" }] })
   const marker = () => ({ id: mode === "other" ? "another" : id, type: "compaction", status: used ? "completed" : "running", reason: mode === "auto" ? "auto" : "manual", summary: reply })
@@ -28,11 +30,18 @@ async function fixture(mode: Mode = "manual", reply = "摘要", options = {}) {
         used = !!event.result
       },
     },
-    generate: { text: async (input: any) => { generated.push(input); return { text: reply } } },
+    generate: { text: async (input: any) => {
+      if (input.prompt.startsWith("[compact-stage: review]")) {
+        reviews.push(input)
+        return { text: reviewPass }
+      }
+      generated.push(input)
+      return { text: reply }
+    } },
     rpc: { register: async (_: any, handlers: any) => { rpc = handlers; return { dispose: async () => {} } } },
   }
   const cleanup = await plugin.setup(ctx)
-  return { progress: (sessionID = "s") => rpc.progress({ sessionID }), run: (instructions = "", model?: { providerID: string; id: string; variant?: string }) => rpc.compact({ sessionID: "s", instructions, model }), invoke: async () => { const event: any = request(); await hook(event); return event }, generated, selections, admissions, cleanup, ctx }
+  return { progress: (sessionID = "s") => rpc.progress({ sessionID }), run: (instructions = "", model?: { providerID: string; id: string; variant?: string }) => rpc.compact({ sessionID: "s", instructions, model }), invoke: async () => { const event: any = request(); await hook(event); return event }, generated, reviews, selections, admissions, cleanup, ctx }
 }
 
 test("manual compaction commits and uses the selected model even when the hook supplies another model", async () => {
@@ -41,6 +50,7 @@ test("manual compaction commits and uses the selected model even when the hook s
   expect(await f.run("", model)).toEqual({ ok: true })
   expect(f.admissions[0].selections).toEqual([{ sessionID: "s", model }])
   expect(f.generated[0].model).toEqual(model)
+  expect(f.reviews[0].model).toEqual(model)
   await f.cleanup?.()
 })
 test("failed model selection stops before compaction or generation and permits retry", async () => {
@@ -96,6 +106,16 @@ test("automatic compaction cannot consume the queued manual prompt", async () =>
   expect(f.generated[0].model).toEqual({ providerID: "test", id: "m" })
   expect(f.generated[1].model).toEqual(model)
 })
+
+test("automatic review uses the session model when a different compaction model generated the draft", async () => {
+  const f = await fixture("auto")
+  const sessionModel = { providerID: "session-provider", id: "session-model", variant: "high" }
+  f.ctx.session.get = async () => ({ model: sessionModel })
+  expect((await f.invoke()).result.summary).toBe("摘要")
+  expect(f.generated[0].model).toEqual({ providerID: "test", id: "m" })
+  expect(f.reviews[0].model).toEqual(sessionModel)
+  await f.cleanup?.()
+})
 test("unrelated manual compaction stays native", async () => {
   const f = await fixture("other")
   expect((await f.invoke()).result).toBeUndefined()
@@ -129,12 +149,13 @@ test("disposing the plugin cancels in-flight automatic generation", async () => 
 })
 
 test("progress is available while manual and automatic generation are blocked, and stops when generation finishes", async () => {
- for (const mode of ["manual", "before_auto"] as const) {
+ for (const mode of ["manual", "auto"] as const) {
   const f = await fixture(mode)
   let started!: () => void, finish!: () => void
   const ready = new Promise<void>(r => { started = r })
   const gate = new Promise<void>(r => { finish = r })
-  f.ctx.generate.text = async () => { started(); await gate; return { text: "summary" } }
+  const generate = f.ctx.generate.text
+  f.ctx.generate.text = async (input: any) => { started(); await gate; return generate(input) }
   const pending = mode === "manual" ? f.run("PRIVATE_REQUIREMENT") : f.invoke()
   await ready
   const during = (await f.progress()).progress
@@ -151,10 +172,77 @@ test("progress is available while manual and automatic generation are blocked, a
   await f.cleanup?.()
  }
 })
+
+test("background summaries never publish progress while running or after completion", async () => {
+ const f = await fixture("before_auto")
+ let started!: () => void, finish!: () => void
+ const ready = new Promise<void>(resolve => { started = resolve })
+ const gate = new Promise<void>(resolve => { finish = resolve })
+ const generate = f.ctx.generate.text
+ f.ctx.generate.text = async (input: any) => {
+  if (input.prompt.startsWith("[compact-stage: review]")) return generate(input)
+  started(); await gate; return { text: "background summary" }
+ }
+ const work = f.invoke()
+ await ready
+ expect((await f.progress()).progress).toBeNull()
+ finish()
+ expect((await work).result.summary).toBe("background summary")
+ expect((await f.progress()).progress).toBeNull()
+ await f.cleanup?.()
+})
+
+test("a background generation failure cannot flash failed compaction progress", async () => {
+ const f = await fixture("before_auto")
+ f.ctx.generate.text = async () => { throw new Error("background failure") }
+ await expect(f.invoke()).rejects.toThrow("background failure")
+ expect((await f.progress()).progress).toBeNull()
+ await f.cleanup?.()
+})
 test("a failed generation has a terminal progress state", async () => {
  const f = await fixture()
  f.ctx.generate.text = async () => { throw new Error("provider failed") }
  expect((await f.run()).ok).toBe(false)
  expect((await f.progress()).progress.phase).toBe("failed")
  await f.cleanup?.()
+})
+
+test("an idle event makes an orphaned native compaction record ineligible for progress", async () => {
+  const f = await fixture("before_auto")
+  f.ctx.session.context = async () => [
+    { id: "stale", type: "compaction", status: "running", reason: "manual" },
+    { id: "idle", type: "idle" },
+  ]
+  expect((await f.invoke()).result.summary).toBe("摘要")
+  expect((await f.progress()).progress).toBeNull()
+  await f.cleanup?.()
+})
+
+test("review false skips the reviewer for both manual and automatic compaction", async () => {
+  const manual = await fixture("manual", "原始摘要", { review: false })
+  expect(await manual.run()).toEqual({ ok: true })
+  expect(manual.generated).toHaveLength(1)
+  expect(manual.reviews).toHaveLength(0)
+  await manual.cleanup?.()
+
+  const automatic = await fixture("auto", "原始摘要", { review: false })
+  automatic.ctx.session.get = async () => { throw new Error("Reviewer model lookup should be skipped") }
+  expect((await automatic.invoke()).result.summary).toBe("原始摘要")
+  expect(automatic.generated).toHaveLength(1)
+  expect(automatic.reviews).toHaveLength(0)
+  await automatic.cleanup?.()
+})
+
+test("failed foreground review stops progress and does not submit an automatic draft", async () => {
+  const f = await fixture("auto")
+  const generate = f.ctx.generate.text
+  f.ctx.generate.text = (input: { prompt: string }) => input.prompt.startsWith("[compact-stage: review]")
+    ? Promise.resolve({ text: JSON.stringify({ accepted: false, feedback: "Missing the task goal." }) })
+    : generate(input)
+  await expect(f.invoke()).rejects.toThrow("Missing the task goal.")
+  const { progress } = await f.progress()
+  expect(progress.phase).toBe("failed")
+  expect(progress.endedAt).toBeNumber()
+  expect(f.generated).toHaveLength(3)
+  await f.cleanup?.()
 })

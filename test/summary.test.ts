@@ -12,6 +12,181 @@ test("normal compaction still makes exactly one call with the unchanged prompt",
  expect(result).toBe("done")
  expect(calls).toEqual([`RULES\n\n<conversation-history>\n${JSON.stringify(messages)}\n</conversation-history>`])
 })
+
+test("a rejected draft is regenerated with the reviewer feedback and only the approved draft is returned", async () => {
+ const drafts: string[] = []
+ const reviews: string[] = []
+ const result = await summarizeHistory({
+  prompt: "Explain the task and its goal", messages, signal: signal(),
+  generate: async prompt => {
+   drafts.push(prompt)
+   return drafts.length === 1 ? "<tool_call>shell" : "The project began to verify simulator accuracy."
+  },
+  review: async prompt => {
+   reviews.push(prompt)
+   return reviews.length === 1
+    ? JSON.stringify({ accepted: false, feedback: "The draft simulates a tool call. State the goal instead." })
+    : JSON.stringify({ accepted: true, feedback: "" })
+  },
+ })
+ expect(result).toBe("The project began to verify simulator accuracy.")
+ expect(reviews).toHaveLength(2)
+ expect(reviews[0]).toContain("<tool_call>shell")
+ expect(drafts[1]).toContain("The draft simulates a tool call. State the goal instead.")
+ expect(drafts[1]).toContain("LAST decision")
+})
+
+test("persistent rejection and invalid reviews cannot submit a draft", async () => {
+ let attempts = 0
+ const input = { prompt: "RULES", messages, signal: signal(), generate: async () => { attempts++; return "draft" } }
+ await expect(summarizeHistory({ ...input, review: async () => '{"accepted":false,"feedback":"Missing the task goal."}' })).rejects.toThrow("Missing the task goal.")
+ expect(attempts).toBe(3)
+ let invalidReviews = 0
+ await expect(summarizeHistory({ ...input, review: async () => {
+  invalidReviews++
+  return "looks good"
+ } })).rejects.toThrow("重试后仍未返回有效")
+ expect(attempts).toBe(4)
+ expect(invalidReviews).toBe(2)
+})
+
+test("a single fenced review with explicit approval does not need a second call", async () => {
+ let reviews = 0
+ const result = await summarizeHistory({
+  prompt: "RULES", messages, signal: signal(), generate: async () => "draft",
+  review: async () => {
+   reviews++
+   return "`".repeat(3) + 'JSON\r\n{"accepted":true,"revisedSummary":"Edited summary"}\r\n' + "`".repeat(3)
+  },
+ })
+ expect(result).toBe("Edited summary")
+ expect(reviews).toBe(1)
+})
+
+test("invalid or empty review output retries the same draft without regenerating it", async () => {
+ for (const reply of ['{"accepted": "true"}', ""]) {
+  let generations = 0
+  const reviews: string[] = []
+  const result = await summarizeHistory({
+   prompt: "RULES", messages, signal: signal(),
+   generate: async () => { generations++; return "same draft" },
+   review: async prompt => {
+    reviews.push(prompt)
+    return reviews.length === 1 ? reply : '{"accepted":true,"feedback":null}'
+   },
+  })
+  expect(result).toBe("same draft")
+  expect(generations).toBe(1)
+  expect(reviews).toHaveLength(2)
+  expect(reviews[1]).toContain("对同一份摘要重新给出结论")
+  expect(payload(reviews[1])).toEqual(payload(reviews[0]))
+ }
+})
+
+test("the reviewer can make a local edit without regenerating the summary", async () => {
+ let generations = 0
+ let reviews = 0
+ const draft = "任务是验证模拟器。当前已准备好测试。接下来运行测试。测试已经准备好了。"
+ const revisedSummary = "任务是验证模拟器。当前已准备好测试。接下来运行测试。"
+ const result = await summarizeHistory({
+  prompt: "RULES", messages, signal: signal(),
+  generate: async () => { generations++; return draft },
+  review: async prompt => {
+   reviews++
+   expect(payload(prompt).summary).toBe(draft)
+   return JSON.stringify({ accepted: true, feedback: "", revisedSummary })
+  },
+ })
+ expect(result).toBe(revisedSummary)
+ expect(generations).toBe(1)
+ expect(reviews).toBe(1)
+})
+
+test("a blank or contradictory reviewer revision is not accepted", async () => {
+ const input = { prompt: "RULES", messages, signal: signal(), generate: async () => "draft" }
+ for (const verdict of [
+  { accepted: true, feedback: "", revisedSummary: " " },
+  { accepted: false, feedback: "regenerate", revisedSummary: "edited draft" },
+ ]) {
+  await expect(summarizeHistory({ ...input, review: async () => JSON.stringify(verdict) })).rejects.toThrow("未返回有效")
+ }
+})
+
+test("whole and split compaction exclude provider state while preserving text and tool payloads", async () => {
+ const reasoning = { type: "reasoning", text: "可读的推理摘要" }
+ const toolCall = { type: "tool-call", name: "read", input: { providerMetadata: "tool input value" } }
+ const toolResult = { type: "tool-result", name: "read", result: { providerMetadata: "tool output value" } }
+ const original = [
+  { role: "user", content: "保留原文" },
+  { role: "assistant", providerMetadata: { anotherProvider: { state: "MESSAGE_STATE" } }, content: [
+   { ...reasoning, providerMetadata: { openai: { reasoningEncryptedContent: "ENCRYPTED_STATE".repeat(1_000) } } },
+   { ...toolCall, providerMetadata: { google: { thoughtSignature: "THOUGHT_SIGNATURE" } } },
+  ] },
+  { role: "tool", content: [toolResult] },
+ ]
+ const expected = [original[0], { role: "assistant", content: [reasoning, toolCall] }, original[2]]
+ const originalJSON = JSON.stringify(original)
+ const run = async (forceSplit: boolean) => {
+  const pieces: string[] = []
+  const result = await summarizeHistory({ prompt: "RULES", messages: original, signal: signal(), generate: async p => {
+   if (p.includes("<conversation-history>")) {
+    expect(p).toBe(`RULES\n\n<conversation-history>\n${JSON.stringify(expected)}\n</conversation-history>`)
+    if (forceSplit) throw overflow()
+    return "whole summary"
+   }
+   const data = payload(p)
+   if (!data.pieces) return "merged summary"
+   for (const piece of data.pieces) pieces.push(piece.text)
+   return JSON.stringify({ summary: "part", quotes: [] })
+  } })
+  expect(result).toBe(forceSplit ? "merged summary" : "whole summary")
+  expect(pieces).toEqual(forceSplit ? expected.map(message => JSON.stringify(message)) : [])
+ }
+ await run(false)
+ await run(true)
+ expect(JSON.stringify(original)).toBe(originalJSON)
+})
+
+test("attachment bytes stay out of whole and split summaries while file references and text survive", async () => {
+ const base64 = Buffer.alloc(380_000, 0xab).toString("base64")
+ const png = { type: "file", name: "bandwidth.png", mime: "image/png", uri: `data:image/png;base64,${base64}` }
+ const report = { type: "file", name: "results.pdf", mime: "application/pdf", uri: "file:///project/results.pdf" }
+ const original = [
+  { role: "user", content: [{ type: "media", filename: "figure.png", media: { source: { type: "base64", mediaType: "image/png", data: base64 } } }] },
+  { role: "tool", content: [
+   { type: "tool-result", name: "read", result: { type: "content", value: [{ type: "text", text: "Read completed" }, png, report] } },
+   { type: "tool-result", name: "read", result: { type: "error", value: { error: "Partial result", content: [png] } } },
+   { type: "tool-result", name: "lookup", result: { type: "json", value: { type: "file", uri: "literal business data" } } },
+  ] },
+  { role: "assistant", content: [{ type: "text", text: "The figure shows a bandwidth drop." }] },
+ ]
+ const originalJSON = JSON.stringify(original)
+ for (const forceSplit of [false, true]) {
+  let wholeHistory: unknown[] = []
+  const fragments: unknown[] = []
+  const result = await summarizeHistory({ prompt: "RULES", messages: original, signal: signal(), generate: async prompt => {
+   expect(prompt.length).toBeLessThan(5_000)
+   if (prompt.includes("<conversation-history>")) {
+    wholeHistory = JSON.parse(prompt.split("\n")[3]!)
+    if (forceSplit) throw overflow()
+    return "whole summary"
+   }
+   const data = payload(prompt)
+   if (!data.pieces) return "merged summary"
+   for (const piece of data.pieces) fragments.push(JSON.parse(piece.text))
+   return JSON.stringify({ summary: "part", quotes: [] })
+  } })
+  expect(result).toBe(forceSplit ? "merged summary" : "whole summary")
+  expect(fragments).toEqual(forceSplit ? wholeHistory : [])
+  const history = JSON.stringify(wholeHistory)
+  for (const text of ["figure.png", "bandwidth.png", "image/png", "application/pdf", report.uri, "Read completed", "Partial result", "literal business data", "The figure shows a bandwidth drop."])
+   expect(history).toContain(text)
+  expect(history).not.toContain("data:image/png;base64")
+  expect(history).toContain('"contentOmitted":true')
+ }
+ expect(JSON.stringify(original)).toBe(originalJSON)
+})
+
 test("overflow splits disjoint source ranges, retains all text and quotes, then merges in order", async () => {
  const accepted: any[] = [], calls: string[] = []
  const result = await summarizeHistory({ prompt: "BASE_REQUIREMENTS", messages, signal: signal(), generate: async p => {
@@ -139,6 +314,24 @@ test("validated verbatim text survives rewriting in the merge response", async (
   return "Context of original quotation: A B paraphrased"
  } })
  expect(result).toContain(quote)
+})
+
+test("a reviewer edit preserves verified quotations even if removed from the draft body", async () => {
+ const quote = "A  B\n中文🙂 original"
+ const result = await summarizeHistory({
+  prompt: "RULES", messages: [{ role: "user", content: quote }, messages[1]], signal: signal(),
+  generate: async p => {
+   if (p.includes("<conversation-history>")) throw overflow()
+   const { pieces } = payload(p)
+   if (!pieces) return `Draft containing ${quote}`
+   return JSON.stringify({ summary: "part", quotes: pieces[0].source === "m1" ? [{ source: "m1", text: quote }] : [] })
+  },
+  review: async p => {
+   expect(payload(p).preservedQuotes).toEqual([{ source: "m1", text: quote }])
+   return JSON.stringify({ accepted: true, feedback: "", revisedSummary: "Revised handoff" })
+  },
+ })
+ expect(result).toBe(`Revised handoff\n\n## 保留原文\n\n来源 m1：\n${quote}`)
 })
 
 test("progress reports only validated completed fragments and identifies merge rounds", async () => {

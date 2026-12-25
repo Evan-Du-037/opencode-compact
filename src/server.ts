@@ -15,9 +15,12 @@ export default Plugin.define({
     const pending = new Map<string, { id: string; prompt: string; model?: CompactInput["model"]; used: boolean; controller: AbortController; error?: string }>()
     const automatic = new Set<AbortController>()
     const templatePath = typeof ctx.options.templatePath === "string" ? ctx.options.templatePath : undefined
+    const reviewEnabled = ctx.options.review !== false
     const hook = await ctx.session.hook("compaction", async request => {
       const history = await ctx.session.context({ sessionID: request.sessionID })
-      const marker = history.findLast(message => message.type === "compaction" && message.status === "running")
+      // A failed hook can leave a native "running" record before the idle event.
+      const latest = history.findLast(message => message.type === "idle" || message.type === "compaction")
+      const marker = latest?.type === "compaction" && latest.status === "running" ? latest : undefined
       // v2.0.26 opens a manual record before the hook, but an automatic record AFTER it.
       // No running marker therefore means automatic/overflow compaction, even with a manual RPC queued.
       const manual = marker?.reason === "manual"
@@ -26,14 +29,23 @@ export default Plugin.define({
       if (task?.used) throw new Error("本次压缩请求已执行。")
       if (task) task.used = true
       const runID = task?.id ?? randomUUID()
-      progress.begin(request.sessionID, runID, task ? "manual" : "auto")
+      // Background precomputation uses this hook without opening a compaction
+      // record. Only publish progress for an admitted, foreground compaction.
+      // Older runtimes may also open auto records after the hook; their summary
+      // still runs, but cannot be identified as foreground at this point.
+      const visible = task !== undefined || marker !== undefined
+      if (visible) progress.begin(request.sessionID, runID, task ? "manual" : "auto")
       const controller = task?.controller ?? new AbortController()
       const monitor = task ? undefined : new AbortController()
       if (monitor) {
         automatic.add(controller)
         // A stopped runner must also cancel its transient automatic-summary request.
         void ctx.session.wait({ sessionID: request.sessionID }, { signal: monitor.signal })
-          .then(() => { if (!monitor.signal.aborted) controller.abort() })
+          .then(() => {
+            if (monitor.signal.aborted) return
+            if (visible) progress.finish(request.sessionID, runID, "cancelled")
+            controller.abort()
+          })
           .catch(() => {})
       }
       try {
@@ -41,16 +53,22 @@ export default Plugin.define({
         // v2 appends a hard-coded template after hooks. Supplying result skips that call.
         // Automatic compaction uses only the template's general requirements, never manual drafts.
         const model = task?.model ?? request.model
+        const reviewModel = reviewEnabled
+          ? task?.model ?? (await ctx.session.get({ sessionID: request.sessionID })).model ?? model
+          : undefined
         const summary = await summarizeHistory({
           prompt, messages: request.messages, signal: controller.signal,
-          onProgress: update => progress.update(request.sessionID, runID, update),
+          onProgress: update => { if (visible) progress.update(request.sessionID, runID, update) },
           generate: async (prompt, signal) => (await ctx.generate.text({ model, prompt }, { signal })).text,
+          review: reviewModel
+            ? async (prompt, signal) => (await ctx.generate.text({ model: reviewModel, prompt }, { signal })).text
+            : undefined,
         })
         request.result = { summary }
         // This reports generation completion, not the end of any subsequently queued conversation.
-        progress.finish(request.sessionID, runID, "complete")
+        if (visible) progress.finish(request.sessionID, runID, "complete")
       } catch (error) {
-        progress.finish(request.sessionID, runID, controller.signal.aborted ? "cancelled" : "failed")
+        if (visible) progress.finish(request.sessionID, runID, controller.signal.aborted ? "cancelled" : "failed")
         if (task) task.error = error instanceof Error ? error.message : String(error)
         throw error
       } finally {

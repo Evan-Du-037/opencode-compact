@@ -41,25 +41,34 @@ for (const name of ['opencode', 'cli', 'tui']) {
   const primary = await config(name)
   const alternateFile = join(configDir, name + (primary.file.endsWith('.jsonc') ? '.json' : '.jsonc'))
   const alternateText = await optional(alternateFile)
-  const items = [primary, ...(alternateText === undefined ? [] : [{ file: alternateFile, text: alternateText, exists: true }])]
-  let installed = false
-  for (const item of items) {
+  const items = [primary, ...(alternateText === undefined ? [] : [{ file: alternateFile, text: alternateText, exists: true }])].map(item => {
     const errors = [], value = parse(item.text, errors, { allowTrailingComma: true })
     if (errors.length || !value || Array.isArray(value) || typeof value !== 'object') throw new Error(`${item.file} 不是有效 JSON/JSONC；未写入配置。`)
-    let next = item.text
     for (const key of ['plugin', 'plugins']) {
       if (value[key] !== undefined && !Array.isArray(value[key])) throw new Error(`${item.file} 的 ${key} 必须是数组。`)
-      if (check) { if (name === 'opencode' && key === 'plugins') installed ||= (value[key] || []).some(entry => decode(entry) === spec); continue }
+    }
+    return { ...item, value }
+  })
+  const registration = items.flatMap(item => item.value.plugins || []).find(entry => decode(entry) === spec)
+  if (check) {
+    if (name === 'opencode') {
+      console.log(`v2 server + tui: ${registration ? '已配置' : '未配置'}`)
+      if (!registration) process.exitCode = 1
+    }
+    continue
+  }
+  for (const [index, item] of items.entries()) {
+    const { value } = item
+    let next = item.text
+    for (const key of ['plugin', 'plugins']) {
       const entries = (value[key] || []).filter(entry => !matches(entry))
-      if (!uninstall && name === 'opencode' && key === 'plugins' && item === primary) entries.push({ package: spec })
+      if (!uninstall && name === 'opencode' && key === 'plugins' && index === 0) {
+        entries.push(registration?.package === spec ? registration : { package: spec })
+      }
       if (JSON.stringify(entries) === JSON.stringify(value[key] || [])) continue
       next = applyEdits(next, modify(next, [key], entries.length ? entries : undefined, { formattingOptions: { insertSpaces: true, tabSize: 2, eol: '\n' } }))
     }
     if (next !== item.text && (!uninstall || item.exists)) changes.push({ ...item, next })
-  }
-  if (check && name === 'opencode') {
-    console.log(`v2 server + tui: ${installed ? '已配置' : '未配置'}`)
-    if (!installed) process.exitCode = 1
   }
 }
 if (!check) {

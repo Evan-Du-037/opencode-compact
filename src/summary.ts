@@ -9,10 +9,13 @@ const MAX_MERGE_ROUNDS = 6
 const MIN_FRAGMENT = 256
 const MAX_QUOTE_CHARS = 32_000
 const MAX_FINAL_CHARS = 48_000
+const MAX_REVIEW_ATTEMPTS = 3
 
 type Piece = { source: string; start: number; end: number; text: string; role?: string }
 type Quote = { source: string; text: string }
+type Draft = { summary: string; quotes?: readonly Quote[] }
 type Generate = (prompt: string, signal: AbortSignal) => Promise<string>
+type ReviewVerdict = { accepted: true; revisedSummary?: string } | { accepted: false; feedback: string }
 
 /** Only affirmative provider overflow errors trigger splitting, never policy/auth/network errors. */
 export function isContextOverflow(error: unknown): boolean {
@@ -25,6 +28,56 @@ function strings(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(strings)
   if (value && typeof value === "object") return Object.values(value).flatMap(strings)
   return []
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function describeAttachment(name: unknown, mime: unknown, location: unknown) {
+  return {
+    type: "attachment",
+    name: typeof name === "string" ? name : undefined,
+    mime: typeof mime === "string" ? mime : undefined,
+    uri: typeof location === "string" && !/^data:/i.test(location) ? location : undefined,
+    contentOmitted: true,
+  }
+}
+
+function summarizeToolContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return content
+  return content.map(item => isRecord(item) && item.type === "file"
+    ? describeAttachment(item.name, item.mime, item.uri)
+    : item)
+}
+
+function summaryPart(part: unknown): unknown {
+  if (!isRecord(part)) return part
+  const { providerMetadata: _, ...content } = part
+  if (content.type === "media" && isRecord(content.media)) {
+    const source = isRecord(content.media.source) ? content.media.source : undefined
+    return describeAttachment(content.filename, content.media.mediaType ?? source?.mediaType, source?.url)
+  }
+  if (content.type === "tool-result" && isRecord(content.result)) {
+    const result = content.result
+    if (result.type === "content") {
+      content.result = { ...result, value: summarizeToolContent(result.value) }
+    } else if (result.type === "error" && isRecord(result.value) && Array.isArray(result.value.content)) {
+      content.result = { ...result, value: { ...result.value, content: summarizeToolContent(result.value.content) } }
+    }
+  }
+  return content
+}
+
+// Convert protocol metadata and attachments at their known boundaries so
+// arbitrary tool inputs and structured JSON results stay intact.
+function summaryMessage(message: unknown): unknown {
+  if (!isRecord(message)) return message
+  const { providerMetadata: _, ...transcript } = message
+  if (Array.isArray(transcript.content)) {
+    transcript.content = transcript.content.map(summaryPart)
+  }
+  return transcript
 }
 
 // Split the payload, never the shared instructions; prefer whole user exchanges, then messages.
@@ -57,17 +110,19 @@ export async function summarizeHistory(input: {
   prompt: string
   messages: readonly unknown[]
   generate: Generate
+  review?: Generate
   signal: AbortSignal
   onProgress?: (progress: SummaryProgress) => void
   /** Injectable clock wait for deterministic recovery tests. */
   wait?: (ms: number, signal: AbortSignal) => Promise<void>
 }): Promise<string> {
-  let calls = 0, completedFragments = 0, mergeRound = 0
+  let calls = 0
+  const draftProgress = { completedFragments: 0, mergeRound: 0 }
   function report(phase: SummaryProgress["phase"], retry?: SummaryProgress["retry"]) {
     // Status reporting must never change the result of a compaction.
-    try { input.onProgress?.({ phase, calls, completedFragments, mergeRound, ...(retry ? { retry } : {}) }) } catch {}
+    try { input.onProgress?.({ phase, calls, ...draftProgress, ...(retry ? { retry } : {}) }) } catch {}
   }
-  async function call(prompt: string, phase: SummaryProgress["phase"]): Promise<string> {
+  async function call(prompt: string, phase: SummaryProgress["phase"], generate = input.generate): Promise<string> {
     for (let attempt = 0; ; attempt++) {
       input.signal.throwIfAborted()
       if (calls >= MAX_CALLS) throw new Error("分块压缩已达到 64 次调用上限，未提交摘要。请缩小压缩要求或选择更大上下文的模型。")
@@ -75,9 +130,9 @@ export async function summarizeHistory(input: {
       const retry = attempt ? { attempt, maxAttempts: CONNECTION_RETRY_DELAYS.length } : undefined
       report(phase, retry)
       try {
-        const text = await input.generate(prompt, input.signal)
+        const text = await generate(prompt, input.signal)
         input.signal.throwIfAborted()
-        if (!text.trim()) throw new Error("模型返回了空摘要。")
+        if (phase !== "reviewing" && !text.trim()) throw new Error("模型返回了空摘要。")
         // Clear retry state even when this was the final generation call.
         if (retry) report(phase)
         return text
@@ -91,8 +146,83 @@ export async function summarizeHistory(input: {
     }
   }
 
+  input.signal.throwIfAborted()
+  const messages = input.messages.map(summaryMessage)
+  const review = input.review
+  const reviewRules = review ? await readFile(new URL("../prompts/review.md", import.meta.url), "utf8") : ""
+  if (review && !reviewRules.trim()) throw new Error("质检模板为空，未开始压缩。")
+  let feedback = ""
+  for (let attempt = 0; attempt < MAX_REVIEW_ATTEMPTS; attempt++) {
+    draftProgress.completedFragments = 0
+    draftProgress.mergeRound = 0
+    const prompt = feedback
+      ? `${input.prompt}\n\n上一次摘要未通过质检。请结合以下评价重新生成摘要，只输出摘要。\n${JSON.stringify({ feedback })}`
+      : input.prompt
+    const draft = await generateDraft({ prompt, messages, signal: input.signal, call, report, progress: draftProgress })
+    const summary = finalizeDraft(draft)
+    if (!review) return summary
+    const reviewInput = JSON.stringify({
+      requirements: input.prompt,
+      summary: draft.summary,
+      ...(draft.quotes?.length ? { preservedQuotes: draft.quotes } : {}),
+    })
+    let result = parseReview(await call(`${reviewRules}\n${reviewInput}`, "reviewing", review))
+    if ("formatError" in result) {
+      const correction = `上一次质检回复无法读取（${result.formatError}）。请对同一份摘要重新给出结论，严格使用上面三个 JSON 格式之一。accepted 必须是布尔值。不要在 JSON 外添加任何文字。`
+      result = parseReview(await call(`${reviewRules}\n${correction}\n${reviewInput}`, "reviewing", review))
+    }
+    if ("formatError" in result) {
+      throw new Error(`质检模型重试后仍未返回有效的通过、修订或退回结论（${result.formatError}），未提交摘要。`)
+    }
+    if (result.accepted) {
+      return result.revisedSummary === undefined ? summary : finalizeDraft({ ...draft, summary: result.revisedSummary })
+    }
+    feedback = result.feedback
+  }
+  throw new Error(`摘要三次未通过质检，未提交摘要。最后一次评价：${feedback}`)
+}
+
+function parseReview(verdict: string): ReviewVerdict | { formatError: string } {
+  const reply = verdict.trim()
+  if (!reply) return { formatError: "回复为空" }
+  const fenced = reply.match(/^`{3}(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*`{3}$/i)
+  let value: unknown
+  try { value = JSON.parse(fenced?.[1] ?? reply) }
+  catch { return { formatError: "回复不是完整的 JSON" } }
+  if (isRecord(value)) {
+    const { accepted, feedback, revisedSummary } = value
+    if (accepted === true && (feedback == null || typeof feedback === "string")) {
+      if (revisedSummary === undefined) return { accepted: true }
+      if (typeof revisedSummary === "string" && revisedSummary.trim()) return { accepted: true, revisedSummary }
+    }
+    if (accepted === false && typeof feedback === "string" && feedback.trim() && revisedSummary === undefined) {
+      return { accepted: false, feedback: feedback.trim().slice(0, 2000) }
+    }
+  }
+  return { formatError: "结论的字段缺失、类型有误或相互矛盾" }
+}
+
+function finalizeDraft(draft: Draft): string {
+  if (!draft.quotes) return draft.summary
+  const missing = draft.quotes.filter(quote => !draft.summary.includes(quote.text))
+  const summary = missing.length
+    ? `${draft.summary}\n\n## 保留原文\n\n${missing.map(quote => `来源 ${quote.source}：\n${quote.text}`).join("\n\n")}`
+    : draft.summary
+  if (summary.length > MAX_FINAL_CHARS) throw new Error("合并摘要超过 48000 字符，未提交摘要。请缩小原文保留范围或压缩要求。")
+  return summary
+}
+
+async function generateDraft(input: {
+  prompt: string
+  messages: readonly unknown[]
+  signal: AbortSignal
+  call: (prompt: string, phase: SummaryProgress["phase"]) => Promise<string>
+  report: (phase: SummaryProgress["phase"]) => void
+  progress: { completedFragments: number; mergeRound: number }
+}): Promise<Draft> {
+  const { messages, call, report, progress } = input
   try {
-    return await call(`${input.prompt}\n\n<conversation-history>\n${JSON.stringify(input.messages)}\n</conversation-history>`, "generating")
+    return { summary: await call(`${input.prompt}\n\n<conversation-history>\n${JSON.stringify(messages)}\n</conversation-history>`, "generating") }
   } catch (error) {
     input.signal.throwIfAborted()
     if (!isContextOverflow(error)) throw error
@@ -104,7 +234,7 @@ export async function summarizeHistory(input: {
     readFile(new URL("../prompts/merge.md", import.meta.url), "utf8"),
   ])
   const originals = new Map<string, string[]>()
-  const pieces: Piece[] = input.messages.map((message, i) => {
+  const pieces: Piece[] = messages.map((message, i) => {
     const text = JSON.stringify(message), source = `m${i + 1}`
     originals.set(source, [...strings(message), text])
     const role = message && typeof message === "object" && "role" in message ? String(message.role) : undefined
@@ -143,7 +273,7 @@ export async function summarizeHistory(input: {
       if (quoteChars > MAX_QUOTE_CHARS) throw new Error("需要逐字保留的内容超过 32000 字符，未提交摘要。请减少原文保留范围。")
       quotes.push({ source: quote.source, text: quote.text })
     }
-    completedFragments++
+    progress.completedFragments++
     report("fragment")
     return [parsed.summary]
   }
@@ -171,16 +301,12 @@ export async function summarizeHistory(input: {
   if (!first) throw exhausted()
   let summaries = [...await fragment(first[0], 1), ...await fragment(first[1], 1)]
   for (let round = 0; round < MAX_MERGE_ROUNDS; round++) {
-    mergeRound = round + 1
+    progress.mergeRound = round + 1
     const before = summaries.join("\n").length
     const merged = await merge(summaries, 0)
     if (merged.length === 1) {
-      let summary = merged[0]!
-      const missing = quotes.filter(q => !summary.includes(q.text))
-      if (missing.length) summary += `\n\n## 保留原文\n\n${missing.map(q => `来源 ${q.source}：\n${q.text}`).join("\n\n")}`
-      if (summary.length > MAX_FINAL_CHARS) throw new Error("合并摘要超过 48000 字符，未提交摘要。请缩小原文保留范围或压缩要求。")
       input.signal.throwIfAborted()
-      return summary
+      return { summary: merged[0]!, quotes }
     }
     if (merged.join("\n").length >= before) throw new Error("中间摘要未能缩短，已停止继续合并；未提交摘要。")
     summaries = merged

@@ -4,14 +4,25 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { createServer } from "node:http"
 import { OpenCode } from "@opencode/client"
-import { compactSession } from "../src/compact.ts"
+import { compactSession, redoCompact, undoCompact } from "../src/compact.ts"
 import { compactRpc } from "../src/rpc.ts"
 const root = await mkdtemp(join(tmpdir(), "compact-v2-"))
 const directory = join(root, "project"), configDir = join(root, "config/opencode")
 await mkdir(directory, { recursive: true }); await mkdir(configDir, { recursive: true })
 const requests: any[] = []
 const requestPaths: string[] = []
-const auto = process.argv.includes("--auto")
+const qualityUndo = process.argv.includes("--quality-undo")
+const reviewEdit = process.argv.includes("--review-edit")
+const reviewFormat = process.argv.includes("--review-format")
+const reviewReject = process.argv.includes("--review-reject")
+const noReview = process.argv.includes("--no-review")
+let rejectReview = reviewReject
+const reviewed: string[] = []
+const rejectedDraft = "<tool_call>fixture shell command</tool_call>"
+const reviewFeedback = "摘要混入了工具调用，请改成交接说明。"
+const revisedSummary = "修订摘要：验证 GC 触发条件；下一步检查写放大。"
+const backgroundTest = process.argv.includes("--background")
+const auto = process.argv.includes("--auto") || backgroundTest || reviewFormat
 const overflow = process.argv.includes("--overflow")
 const overflowFail = process.argv.includes("--overflow-fail")
 const progressTest = process.argv.includes("--progress")
@@ -24,14 +35,36 @@ let resetCount = 0
 let releaseProgress!: () => void
 const progressGate = new Promise<void>(resolve => { releaseProgress = resolve })
 let fragments = 0
-const promptTokens = auto ? 31000 : 200
 const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   const body = await req.json() as any
+  const serialized = JSON.stringify(body)
+  if (serialized.includes("[compact-stage: review]")) {
+    reviewed.push(body.model)
+    const rejected = rejectReview || (qualityUndo && serialized.includes(rejectedDraft))
+    let text = rejected
+      ? JSON.stringify({ accepted: false, feedback: reviewFeedback })
+      : JSON.stringify({ accepted: true, feedback: "", ...(reviewEdit ? { revisedSummary } : {}) })
+    if (reviewFormat) {
+      if (reviewed.length === 1) text = '{"accepted":"true"}'
+      else {
+        assert(serialized.includes("对同一份摘要重新给出结论"), "Format retry did not ask for a corrected verdict")
+        text = [ "`".repeat(3) + "json", JSON.stringify({ accepted: true, revisedSummary }), "`".repeat(3) ].join("\n")
+      }
+    }
+    const id = "chatcmpl-review"
+    if (!body.stream) return Response.json({ id, object: "chat.completion", created: 1, model: "test", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }] })
+    const frames = [
+      { id, object: "chat.completion.chunk", model: "test", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+      { id, object: "chat.completion.chunk", model: "test", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ]
+    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+  }
   requests.push(body)
   requestPaths.push(new URL(req.url).pathname)
   await writeFile(join(root, "requests.json"), JSON.stringify(requests, null, 2))
   const compact = JSON.stringify(body).includes("会话压缩指南")
-  if (compact && progressTest) await progressGate
+  const promptTokens = backgroundTest ? (requests.filter(r => !JSON.stringify(r).includes("会话压缩指南")).length === 1 ? 200 : 80000) : auto ? 31000 : 200
+  if (compact && (progressTest || backgroundTest)) await progressGate
   if (compact && process.argv.includes("--slow")) await Bun.sleep(8000)
   const prompt = (body.messages ?? []).map((m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((p: any) => p.text ?? "").join("\n")).join("\n")
   if (overflow && compact && prompt.length > 7000) return Response.json({error:{code:"context_length_exceeded",message:"context_length_exceeded: Your input exceeds the context window of this model."}},{status:400})
@@ -48,7 +81,11 @@ const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   }
   if (fragment && ++fragments === 2 && overflowFail) return Response.json({error:{message:"fixture chunk failure"}},{status:400})
   if(compact && process.argv.includes("--fail")) return Response.json({error:{message:"fixture generation rejected"}},{status:400})
-  const text = fragment ? JSON.stringify({summary:"GC 中间事实，下一步检查写放大。",quotes:[]}) : compact ? "测试摘要：GC 在 free_blocks < 7 时触发；下一步检查写放大。" : "## Objective\n验证 GC 原文 A  B 中文🙂。"
+  const text = fragment
+    ? JSON.stringify({summary:"GC 中间事实，下一步检查写放大。",quotes:[]})
+    : compact
+      ? qualityUndo && !prompt.includes(reviewFeedback) ? rejectedDraft : "测试摘要：GC 在 free_blocks < 7 时触发；下一步检查写放大。"
+      : "## Objective\n验证 GC 原文 A  B 中文🙂。"
   const id = `chatcmpl-${Date.now()}`
   if (!body.stream) return Response.json({ id, object: "chat.completion", created: 1, model: "test", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }], usage: { prompt_tokens: promptTokens, completion_tokens: 30, total_tokens: promptTokens + 30 } })
   return new Response(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", model: "test", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id, object: "chat.completion.chunk", model: "test", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: promptTokens, completion_tokens: 30, total_tokens: promptTokens + 30 } })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
@@ -75,10 +112,10 @@ const proxy = createServer(async (req, res) => {
 if (disconnect) await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve))
 const providerPort = disconnect ? (proxy.address() as { port: number }).port : model.port
 await writeFile(join(configDir, "opencode.json"), JSON.stringify({
-  model: "mock/test", plugins: [{ package: pathToFileURL(resolve(".")).href }],
-  compaction: { auto, keep: { tokens: 0 } },
+  model: "mock/test", plugins: [{ package: pathToFileURL(resolve(".")).href, ...(noReview ? { options: { review: false } } : {}) }],
+  compaction: { auto, background: backgroundTest, keep: { tokens: 0 } },
   providers: {
-    mock: { name: "Local fixture", package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${providerPort}/v1`, apiKey: "local-test" }, models: { test: { name: "Local fixture", limit: { context: auto ? 32000 : 128000, output: 2048 } } } },
+    mock: { name: "Local fixture", package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${providerPort}/v1`, apiKey: "local-test" }, models: { test: { name: "Local fixture", ...(backgroundTest ? {variants:[{id:"fixture"}]} : {}), limit: { context: auto && !backgroundTest ? 32000 : 128000, output: 2048 } } } },
     selected: { name: "Selected fixture", package: "@ai-sdk/openai-compatible", settings: { baseURL: `http://127.0.0.1:${providerPort}/selected/v1`, apiKey: "local-test" }, models: { replacement: { name: "Selected fixture", limit: { context: 128000, output: 2048 } } } },
   },
 }))
@@ -96,10 +133,65 @@ try {
 
  await until(async()=>{ const p=await client.plugin.list({location:{directory}}); if(p.data.some(p=>p.id==="evan.compact-form" || p.state.status==="failed")){console.log("PLUGIN",JSON.stringify(p.data.filter(p=>p.id==="evan.compact-form")));return p} })
  const session=await client.session.create({title:"Compact v2 smoke",location:{directory}})
- await client.session.switchModel({sessionID:session.id,model:{providerID:"mock",id:"test"}})
+ await client.session.switchModel({sessionID:session.id,model:{providerID:"mock",id:"test", ...(backgroundTest ? {variant:"fixture"} : {})}})
  await client.session.prompt({sessionID:session.id,text:"讨论 GC 触发条件，原文 A  B 中文🙂。" + (overflow ? "历史事实 ABC 中文🙂。".repeat(1200) : "")})
  await client.session.wait({sessionID:session.id})
- if(disconnect) {
+ if(qualityUndo) {
+  const compact = () => compactSession({
+   client, location: { directory }, sessionID: session.id, fields: { instructions: "" },
+   model: { providerID: "selected", id: "replacement" },
+  })
+  await compact()
+  const context = () => client.session.context({sessionID:session.id})
+  const conversation = async () => (await context()).filter(message => message.type !== "idle")
+  const checkpoint = (await context()).find(m => m.type === "compaction")
+  assert(checkpoint?.status === "completed" && checkpoint.summary.includes("测试摘要"), "Rejected draft reached the checkpoint")
+  assert(reviewed.length === 2 && reviewed.every(m => m === "replacement"), "Review did not use the selected model")
+  assert(requests.some(r => JSON.stringify(r).includes(reviewFeedback)), "Reviewer feedback was not sent to the rewrite")
+  const afterCheckpoint = "压缩后的旧消息。"
+  const afterRollback = "从压缩前继续的新消息。"
+  await client.session.prompt({sessionID:session.id,text:afterCheckpoint})
+  await client.session.wait({sessionID:session.id})
+  const latest = await conversation()
+  await undoCompact(client, session.id)
+  const getSession = () => client.session.get({sessionID:session.id})
+  assert((await getSession()).revert?.messageID === checkpoint.id, "Rollback did not stage the checkpoint boundary")
+  await redoCompact(client, session.id)
+  assert(!(await getSession()).revert, "Redo left the rollback staged")
+  assert(JSON.stringify(await conversation()) === JSON.stringify(latest), "Redo did not restore the exact conversation")
+
+  await undoCompact(client, session.id)
+  await client.session.prompt({sessionID:session.id,text:afterRollback})
+  await client.session.wait({sessionID:session.id})
+  const restored = await conversation()
+  assert(!restored.some(m => m.id === checkpoint.id), "Branch still contains the removed checkpoint")
+  assert(restored.some(m => m.type === "user" && m.text.includes("讨论 GC")), "Rollback did not recover the original message")
+  assert(!restored.some(m => m.type === "user" && m.text.includes(afterCheckpoint)), "Branch still contains the message after the checkpoint")
+  const lastRequest = JSON.stringify(requests.at(-1))
+  assert(lastRequest.includes("讨论 GC") && lastRequest.includes(afterRollback) && !lastRequest.includes(afterCheckpoint), "The model did not receive the rolled back history")
+  try {
+   await redoCompact(client, session.id)
+   throw new Error("Redo unexpectedly succeeded after a new message")
+  } catch (error) {
+   assert(String(error).includes("没有可恢复的压缩回退"), String(error))
+  }
+  assert(JSON.stringify(await conversation()) === JSON.stringify(restored), "Refused redo changed the conversation")
+  console.log("PASS reviewed rewrite, rollback and redo, and committing rollback on a new prompt")
+ } else if(backgroundTest) {
+  await client.session.prompt({sessionID:session.id,text:"继续讨论，验证后台摘要。"})
+  await client.session.wait({sessionID:session.id})
+  await client.session.prompt({sessionID:session.id,text:"在下一轮边界检查后台摘要。"})
+  await client.session.wait({sessionID:session.id})
+  await until(async()=>requests.some(r=>JSON.stringify(r).includes("会话压缩指南"))?true:undefined)
+  const status=()=>client.rpc(compactRpc).progress({sessionID:session.id},{location:{directory}}) as Promise<any>
+  assert((await status()).progress===null,"Background summary appeared as active compaction")
+  const before=await client.session.context({sessionID:session.id})
+  assert(!before.some(m=>m.type==="compaction"),"Unexpected foreground compaction record")
+  releaseProgress()
+  await Bun.sleep(300)
+  assert((await status()).progress===null,"Background summary flashed terminal progress")
+  console.log("PASS background summary has no foreground progress or compaction record")
+ } else if(disconnect) {
   const work = (auto
    ? client.session.prompt({sessionID:session.id,text:"触发自动压缩。"}).then(()=>client.session.wait({sessionID:session.id}))
    : compactSession({client,location:{directory},sessionID:session.id,fields:{instructions:""},model:{providerID:"selected",id:"replacement"}})).then(()=>undefined,error=>error)
@@ -214,18 +306,34 @@ try {
   await client.session.wait({sessionID:session.id})
   const history=await client.session.context({sessionID:session.id})
   const custom=requests.filter(r=>JSON.stringify(r).includes("会话压缩指南"))
-  assert(custom.length===1,"Expected one custom automatic summary")
+  assert(custom.length===(reviewReject?3:1),"Unexpected number of custom automatic drafts")
   assert(!JSON.stringify(custom[0]).includes("用户提示"),"Automatic compaction included user prompt section")
   assert(!JSON.stringify(custom[0]).includes("You MUST use this format"),"Native template leaked")
-  if(process.argv.includes("--fail")) {
+  if(reviewReject) {
+    const info = await client.session.get({sessionID:session.id})
+    assert(info.outcome==="failed","Rejected automatic compaction did not stop execution")
+    assert(history.at(-1)?.type==="idle"&&logs.includes("摘要三次未通过质检"),"Missing terminal review error")
+    assert(!history.some(m=>m.type==="compaction"&&m.status==="completed"),"Rejected automatic draft was submitted")
+    assert(reviewed.length===3,"Expected three review attempts")
+    const {progress}=await client.rpc(compactRpc).progress({sessionID:session.id},{location:{directory}}) as {progress:{phase:string;endedAt?:number}|null}
+    assert(progress===null||(progress.phase==="failed"&&progress.endedAt!==undefined),"Failed review still appeared active in plugin progress")
+    console.log("NATIVE RUNNING RECORD AFTER FAILURE",history.some(m=>m.type==="compaction"&&m.status==="running"))
+    rejectReview=false
+    await compactSession({client,location:{directory},sessionID:session.id,fields:{instructions:"重新压缩"}})
+    const recovered=await client.session.context({sessionID:session.id})
+    assert(recovered.some(m=>m.type==="compaction"&&m.status==="completed"),"Could not manually compact the session again")
+    console.log("PASS failed review stops plugin progress and permits manual recovery")
+  } else if(process.argv.includes("--fail")) {
     assert((await client.session.get({sessionID:session.id})).outcome==="failed","Failed automatic summary did not stop execution")
     assert(!history.some(m=>m.type==="compaction"&&m.status==="completed"),"Failed automatic summary was persisted")
     assert(requests.length===2,"Failed automatic summary silently fell back or continued")
     console.log("PASS automatic failure preserves history without fallback")
   } else {
-    assert(history.some(m=>m.type==="compaction"&&m.reason==="auto"&&m.status==="completed"&&m.summary.includes("测试摘要")),"Custom automatic compaction did not complete")
+    const summary = reviewEdit || reviewFormat ? revisedSummary : "测试摘要"
+    assert(history.some(m=>m.type==="compaction"&&m.reason==="auto"&&m.status==="completed"&&m.summary.includes(summary)),"Custom automatic compaction did not complete")
     assert(requests.length===3,"Agent did not resume after automatic compaction")
-    assert(JSON.stringify(requests.at(-1)).includes("测试摘要"),"Next model call did not receive the custom checkpoint")
+    assert(JSON.stringify(requests.at(-1)).includes(summary),"Next model call did not receive the custom checkpoint")
+    if (reviewFormat) assert(reviewed.length === 2, "Expected one format retry and no regeneration")
     console.log("PASS custom automatic compaction and agent continuation")
   }
  } else if(process.argv.includes("--hold") || process.argv.includes("--hold-native")) {
@@ -239,11 +347,19 @@ try {
    await compactSession({client,location:{directory},sessionID:session.id,fields:{instructions}})
    const compact=requests.slice(count).filter(r=>JSON.stringify(r).includes("会话压缩指南"))
    assert(compact.length===1,`Expected one custom request: ${JSON.stringify(requests.slice(count))}`)
+   if(reviewEdit) {
+    const history=await client.session.context({sessionID:session.id})
+    assert(history.some(m=>m.type==="compaction"&&m.status==="completed"&&m.summary===revisedSummary),"Reviewer revision was not submitted")
+   }
    assert(!JSON.stringify(compact[0]).includes("You MUST use this format"),"Default prompt leaked")
    assert(instructions.trim()?JSON.stringify(compact[0]).includes(instructions):!JSON.stringify(compact[0]).includes("## 用户提示"),"Conditional block failed")
    console.log("PASS",instructions.trim()?"with instructions":"blank instructions")
    await client.session.prompt({sessionID:session.id,text:"继续讨论 GC。"})
    await client.session.wait({sessionID:session.id})
   }
+ }
+ if (noReview) {
+  assert(reviewed.length === 0, "Review ran despite options.review=false")
+  console.log("PASS compaction completed with no review calls")
  }
 } finally {releaseProgress();child.kill();await child.exited;proxy.closeAllConnections();proxy.close();model.stop()}
