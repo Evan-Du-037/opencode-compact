@@ -78,6 +78,8 @@ opencode reload
 
 然后关闭并重新打开 OpenCode 终端界面。v2 通常连接后台服务，仅关闭窗口未必重新加载后端；`opencode reload` 会重新读取服务端配置。
 
+**更新插件代码之后**要用 `opencode service restart` 彻底重启后台服务，再重新打开终端界面。后台服务会在插件文件变化时自动重新加载；如果它恰好加载到改了一半的文件，之后 `opencode reload` 仍可能沿用那份过期的模块而报“插件启动失败”（日志里是 `Export named '…' not found`）。重启后台服务可以清掉。
+
 安装器向 `opencode.json(c)` 的 `plugins` 添加本插件**目录**。v2 从目录中的 `server.ts` / `tui.tsx` 分别加载后端和终端入口。安装器同时移除本插件在 `opencode.json(c)`、`cli.json(c)`、旧 `tui.json(c)` 中的重复或 v1 文件入口，保留其他设置、插件和 JSONC 注释，修改前创建备份。
 
 ```bash

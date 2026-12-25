@@ -14,6 +14,7 @@
 - `--disconnect --disconnect-always`、`--auto --disconnect --disconnect-always`：各 11 次请求（原来 3 次），分别用时 85 秒和 86 秒；没有成功的压缩记录，历史保留，手动压缩的失败记录带原因。
 - 与原生重试相比做不到的：额度用完只能按报错文字区分，区分不了的当限流重试；看不到超时，没有“超时最多重试 3 次”的限制；主机解析不到、没有路由这类网络错误没有单独的一小时预算；没有随机抖动；看不到 `x-should-retry` 响应头；模型输出无法解析时会当作服务端错误重试（原生不重试）。
 - 保持现状的两处：失败记录里的报错文字仍带 OpenCode 内部的调用栈（`session/runner/llm.ts` 第 203 行用 `Cause.pretty` 生成，上一轮实测五种抛错写法结果相同）；摘要被模型截断时发现不了。
+- 升级后的一次失误，记下来免得重复：后台服务（`opencode-cli serve --service`）从 12-25 10:21 一直在运行，并在插件文件变化时自动重新加载。它加载到了改到一半的状态（`retry.ts` 已删掉旧导出，`summary.ts` 还在导入它），之后同一进程里的 `opencode reload` 一直报 `Export named 'CONNECTION_RETRY_DELAYS' not found`，共 174 次。当前源码里没有这个名字，23 次冒烟测试的新进程加载都正常。用 `opencode service restart` 重启后台服务后，`opencode api plugin.list` 显示 `evan.compact` 的状态为 `active`，新进程里没有失败记录。README 的安装一节已补上这一点。
 - 真实终端测试本次没有重做：改动不涉及终端界面。
 
 全部使用本地假模型和隔离会话，没有使用真实凭据或用户历史。未验证：v2.6.7 以外的运行时；真实服务商的报错文字（各家写法取自 OpenCode 源码里的表，用假模型原样返回）；持续限流到放弃的总时长。
